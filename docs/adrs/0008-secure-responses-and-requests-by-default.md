@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Amends the security header decision in [0007](./0007-add-cookie-redirect-and-security-header-helpers.md).
+Accepted. Amends the security header decision in [0007](./0007-add-cookie-redirect-and-security-header-helpers.md). Amended by [0010](./0010-add-cors.md): trusted origins are canonicalized, credentialed CORS origins are trusted, and rejections can be customized.
 
 ## Context
 

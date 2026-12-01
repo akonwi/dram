@@ -15,6 +15,7 @@ The package root provides Dram's HTTP foundation:
 - buffered text and byte responses plus deferred server-sent event streams;
 - cookie reading and writing with safe defaults and local-by-default redirects;
 - security headers and cross-origin (CSRF) request protection, on by default;
+- opt-in CORS for browsers on other origins;
 - automatic conditional `GET` (304) for responses with an `ETag`, and opt-in gzip compression;
 - case-insensitive, multi-value headers;
 - bounded request bodies with a 1 MiB default;
@@ -329,6 +330,45 @@ app.cross_origin_protection(enabled: false)
 ```
 
 Behind a proxy that rewrites `Host`, browsers without `Sec-Fetch-Site` (pre-2023) are rejected unless their origin is trusted.
+
+Trusted origins are matched the way browsers send them: scheme and host are lowercased and default ports dropped, so `https://accounts.example.com:443` matches `https://accounts.example.com`. Use punycode for non-ASCII hosts.
+
+`app.cross_origin_denied(handler)` replaces the rejection, for example with JSON for an API. The response arrives as the default 403, route parameters are set when a route matched, and middleware doesn't run, so state it adds isn't there:
+
+```ard
+app.cross_origin_denied(fn(request, response) {
+  response.json(403, ["error": "cross-origin request"])
+})
+```
+
+### CORS
+
+Browsers stop a page on one origin from reading responses from another, and from sending requests with JSON bodies, custom headers, or methods other than `GET`, `HEAD`, and `POST`, unless the server allows it through CORS. `app.cors(...)` allows the origins you list. It is off by default.
+
+```ard
+app.cors(origins: ["https://app.example.com", "http://localhost:5173"])
+
+app.cors(
+  origins: ["https://app.example.com"],
+  credentials: true,                   // cookies and HTTP auth; default false
+  methods: ["GET", "POST"],            // default GET, HEAD, POST, PUT, PATCH, DELETE
+  headers: ["Content-Type"],           // default: whatever the preflight asks for
+  expose_headers: ["ETag", "X-Total"], // response headers JS may read; default none
+  max_age: 600,                        // seconds a preflight is cached; default 7200
+)
+
+app.cors(origins: ["*"])  // any origin, without credentials, e.g. a public read API
+app.cors(origins: [])     // off
+```
+
+Origins are exact `scheme://host[:port]` values, matched like trusted origins. There are no subdomain patterns. `null` (sandboxed frames, `file:` pages) is matched only by `"*"`. `"*"` can't be combined with other origins or with `credentials: true`. Invalid options panic.
+
+- **Preflights.** A preflight is an `OPTIONS` request with `Origin` and `Access-Control-Request-Method`. Dram answers it before routing and middleware. When the origin, method, and requested headers are allowed, the answer is `204` with the `Access-Control-Allow-*` and `Access-Control-Max-Age` headers. Otherwise it is `403 Forbidden: CORS preflight` with no CORS headers. Preflights don't carry cookies, so authentication middleware never sees them. Routes don't need `OPTIONS` handlers or the exact trailing-slash form: the actual request still gets its 404, 405, or 308, with CORS headers, and the browser follows a 308. `OPTIONS` requests that aren't preflights are routed as usual.
+- **Responses.** Every response to an allowed origin gets `Access-Control-Allow-Origin` with that origin, plus `Access-Control-Allow-Credentials` and `Access-Control-Expose-Headers` when configured. That includes fallbacks, redirects, short-circuiting middleware, event streams, gzip and 304 responses, Dram's own 400, 413, and 500 responses, and the cross-origin 403. Dram owns these three headers: it replaces or removes any a handler sets, so a handler can't widen the policy. Every response varies on `Origin` (`Vary: Origin`) so caches keep them apart. With `"*"`, every response gets `Access-Control-Allow-Origin: *` instead.
+- **Cross-origin request protection.** With `credentials: true`, the CORS origins are also trusted origins, so their `POST` requests pass. They can already send credentialed requests, so this grants nothing more. Without credentials they are not trusted, because a plain form on a trusted origin could still post with the user's cookies. A credential-less API that takes cross-origin writes lists its origins in `trusted_origins` or uses `allow_cross_origin()`. `"*"` is never trusted.
+- **Cookies.** Cross-site cookies need `same_site: dram::SameSite::none, secure: true`. `http://localhost:5173` and `http://localhost:3000` are the same site, so `Lax` cookies work in development. Browsers that block third-party cookies may still withhold them. `EventSource` sends cookies when created with `{withCredentials: true}`, which needs `credentials: true`.
+
+CORS decides which pages may read responses; it does not authenticate or authorize anyone. `methods` and `headers` only shape preflights, and simple requests (`GET`, `HEAD`, form `POST`) are sent without one. Check permissions in handlers or middleware. CORS doesn't apply to WebSockets.
 
 ### Conditional requests and compression
 
