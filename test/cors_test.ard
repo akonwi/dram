@@ -354,6 +354,7 @@ test fn origins_are_matched_canonically() Void!Str {
   for origin in [
     "https://app.example",
     "https://app.example:443",
+    "https://app.example:000000443",
     "http://localhost",
     "http://[::1]:8080",
     "HTTPS://APP.EXAMPLE",
@@ -402,6 +403,8 @@ test fn invalid_configuration_panics() Void!Str {
     "https://app.example:99999999",
     "https://app.example:65536",
     "https://app.example:0",
+    "https://app.example:0000",
+    "https://app.example:+443",
     "https://app.example:-1",
     "https://app%2eexample",
     " https://app.example",

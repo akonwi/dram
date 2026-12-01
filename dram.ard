@@ -755,12 +755,18 @@ private fn canonical_origin(origin: Str) Str? {
 // A port without leading zeros, "" when absent or the scheme's default,
 // and "invalid" when out of range.
 private fn canonical_port(scheme: Str, port: Str) Str {
+  let digits = strings::TrimLeft(port, "0")
   match port {
     "" => "",
     _ => {
-      match port.size() <= 5 {
+      match digits.size() <= 5 {
         true => {
-          match strconv::Atoi(port) {
+          match strconv::Atoi(
+            match digits {
+              "" => "0",
+              _ => digits,
+            },
+          ) {
             ok(number) => {
               if number < 1 or number > 65_535 {
                 "invalid"
