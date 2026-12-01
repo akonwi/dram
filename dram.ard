@@ -158,8 +158,8 @@ impl Request {
   // down. Always false for in-memory requests and for apps served by an
   // application-owned `http.Server`.
   fn draining() Bool {
-    match drain_signal(self.context) {
-      drain => request_context::err(drain.context).is_some(),
+    match drain_context(self.context) {
+      drain => request_context::err(drain).is_some(),
       _ => false,
     }
   }
@@ -239,17 +239,15 @@ private struct DrainKey {
   marker: Int,
 }
 
-private struct DrainSignal {
-  context: go_context::Context,
-}
-
 private fn drain_key() DrainKey {
   DrainKey{marker: 0}
 }
 
-private fn drain_signal(context: go_context::Context) DrainSignal? {
+// The drain context of the `Server` that accepted a request, which `shutdown`
+// and `close` cancel. None for requests not served by a `Server`.
+private fn drain_context(context: go_context::Context) go_context::Context? {
   match request_context::value(context, drain_key()) {
-    boxed => unsafe::cast<DrainSignal>(boxed),
+    boxed => unsafe::cast<go_context::Context>(boxed),
     _ => Maybe::new(),
   }
 }
@@ -1165,11 +1163,7 @@ impl App {
       let address = net::JoinHostPort(host.or("127.0.0.1"), strconv::Itoa(port))
       let listener = try net::Listen("tcp", address) -> error { Result::err(error.error()) }
       let drain, cancel_drain = go_context::WithCancel(go_context::Background())
-      let base = request_context::with_value(
-        go_context::Background(),
-        drain_key(),
-        DrainSignal{context: drain},
-      )
+      let base = request_context::with_value(go_context::Background(), drain_key(), drain)
       let server = &mut http::Server{}
       server.Handler = snapshot_app(self)
       server.BaseContext = fn(_listener: net::Listener) go_context::Context {
@@ -2508,9 +2502,9 @@ private fn deliver_sse_response(
     cancel_stream()
   })
   defer stop_transport()
-  let stop_drain: fn() Bool = match drain_signal(transport_context) {
+  let stop_drain: fn() Bool = match drain_context(transport_context) {
     drain => {
-      go_context::AfterFunc(drain.context, fn() {
+      go_context::AfterFunc(drain, fn() {
         cancel_stream()
       })
     },
