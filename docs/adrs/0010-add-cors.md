@@ -40,15 +40,28 @@ app.cors(
 
 ### Origins
 
-- **Exact matching.** Origins are exact `scheme://host[:port]` values. Configured and request origins are canonicalized the same way: scheme and host lowercased, `:443` for `https` and `:80` for `http` dropped.
-- **Rejected at configuration.** Anything else panics at configuration: paths (including `/`), userinfo, queries, fragments, empty or malformed ports, and non-ASCII hosts (use punycode). A request origin in any of those forms matches nothing.
+- **Exact matching.** Origins are exact `scheme://host[:port]` values. Configured and request origins are canonicalized the same way, into the form browsers send:
+  - scheme and host lowercased;
+  - the port without leading zeros, and dropped when it is the default (`:443` for `https`, `:80` for `http`);
+  - IPv6 addresses in their shortest form, in brackets.
+
+  Other schemes with a host, such as `chrome-extension://id`, are allowed.
+- **Rejected at configuration.** Anything else panics at configuration:
+  - surrounding whitespace;
+  - paths (including `/`), userinfo, queries, and fragments;
+  - percent-escapes;
+  - empty or out-of-range ports;
+  - IPv6 zones and IPv4-mapped addresses;
+  - non-ASCII hosts (use punycode).
+
+  A request origin in any of those forms matches nothing.
 - **No patterns.** There are no subdomain patterns or predicates.
-- **`"*"`.** It allows any origin, including `null`. Explicit lists never match `null`, because sandboxed frames and `file:` pages share it. `"*"` can't be combined with other origins or with `credentials: true`; both panic.
+- **`"*"`.** It allows any well-formed origin, and `null`. Explicit lists never match `null`, because sandboxed frames and `file:` pages share it. `"*"` can't be combined with other origins or with `credentials: true`; both panic.
 - **Validation.** Methods and header names must be HTTP tokens, and `max_age` must not be negative. `0` is sent as `0`.
 
 ### Preflights
 
-When CORS is configured, Dram answers every request that is `OPTIONS` with `Origin` and `Access-Control-Request-Method` itself. It answers before routing, middleware, and cross-origin request protection, inside the recovery boundary.
+When CORS is configured, Dram answers every request that is `OPTIONS` with `Origin` and `Access-Control-Request-Method` itself. It answers before routing, middleware, and cross-origin request protection, inside the recovery boundary. One exception: a preflight with an oversized or unreadable body still gets Dram's 413 or 400, with the preflight `Vary` and no CORS headers.
 
 - **Allowed.** A preflight is allowed when it has exactly one allowed `Origin` and exactly one `Access-Control-Request-Method` that is a token in `methods` (methods are case-sensitive). Each requested header must be a token and, if `headers` is set, in it (case-insensitively). The answer is `204` with:
   - `Access-Control-Allow-Origin` (the origin, or `*`);
@@ -59,7 +72,7 @@ When CORS is configured, Dram answers every request that is `OPTIONS` with `Orig
 - **Not allowed.** Any other preflight gets `403 Forbidden: CORS preflight` with no CORS headers. That shows the reason in logs and developer tools instead of running the app's `OPTIONS` handler or returning a misleading 404.
 - **Both answers** send `Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers` and the app's security headers.
 
-Because preflights aren't routed, routes need no `OPTIONS` handlers. Auth middleware never sees preflights, and a preflight to the other trailing-slash form succeeds. The actual request then gets its 404, 405, or 308 with CORS headers, and browsers follow a 308 for an allowed origin. `OPTIONS` requests without `Access-Control-Request-Method` are routed as before. Without `app.cors`, nothing changes.
+Because preflights aren't routed, routes need no `OPTIONS` handlers. Auth middleware never sees preflights, and a preflight to the other trailing-slash form succeeds. The actual request then gets its 404, 405, or 308 with CORS headers. The browser can follow the 308, and may preflight the new URL first. Current Chromium does. `OPTIONS` requests without `Access-Control-Request-Method` are routed as before. Without `app.cors`, nothing changes.
 
 ### Actual responses
 

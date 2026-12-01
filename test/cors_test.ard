@@ -272,6 +272,15 @@ test fn any_origin_sends_a_wildcard_to_everyone() Void!Str {
     try testing::assert(acao(response) == "*", "{request.path}: Allow-Origin {acao(response)}")
     try testing::assert(not varies_on_origin(response), "wildcard varies on Origin")
   }
+  for origin in ["", "garbage", "https://example/path", "https://u@example"] {
+    let bad = app.handle(preflight("/items", origin, "PUT", ""))
+    try testing::assert(bad.status == 403 and acao(bad) == "", "wildcard preflight from [{origin}]")
+  }
+  let two = &mut preflight("/items", APP_ORIGIN, "PUT", "")
+  two.headers.add("Origin", "https://other.example")
+  try testing::assert(app.handle(two.*).status == 403, "wildcard preflight with two origins")
+  let empty_list = app.handle(preflight("/items", APP_ORIGIN, "PUT", ",,"))
+  try testing::assert(empty_list.status == 403, "empty header list entries accepted")
   let probe = app.handle(preflight("/items", "null", "PUT", "authorization"))
   try testing::assert(probe.status == 204 and acao(probe) == "*", "wildcard preflight")
   try testing::assert(
@@ -333,8 +342,24 @@ test fn origins_are_matched_canonically() Void!Str {
   app.get("/", fn(request, response) {
     response.text(200, "ok")
   })
-  app.cors(origins: ["HTTPS://App.Example:443", "http://localhost:80", "http://[::1]:8080"])
-  for origin in ["https://app.example", "http://localhost", "http://[::1]:8080", "HTTPS://APP.EXAMPLE"] {
+  app.cors(
+    origins: [
+      "HTTPS://App.Example:00443",
+      "http://localhost:80",
+      "http://[0:0:0:0:0:0:0:1]:08080",
+      "https://edge.example:65535",
+      "chrome-extension://abcdef",
+    ],
+  )
+  for origin in [
+    "https://app.example",
+    "https://app.example:443",
+    "http://localhost",
+    "http://[::1]:8080",
+    "HTTPS://APP.EXAMPLE",
+    "https://edge.example:65535",
+    "chrome-extension://abcdef",
+  ] {
     let response = app.handle(from("GET", "/", origin))
     try testing::assert(acao(response) == origin, "{origin} not matched")
   }
@@ -345,6 +370,9 @@ test fn origins_are_matched_canonically() Void!Str {
     "https://app.example.evil",
     "https://evil-app.example",
     "https://app.example@evil.example",
+    "https://app%2eexample",
+    " https://app.example",
+    "http://[::1%25eth0]:8080",
     "null",
     "",
   ] {
@@ -372,6 +400,15 @@ test fn invalid_configuration_panics() Void!Str {
     "https://:8080",
     "https://app.example:",
     "https://app.example:99999999",
+    "https://app.example:65536",
+    "https://app.example:0",
+    "https://app.example:-1",
+    "https://app%2eexample",
+    " https://app.example",
+    "https://app.example ",
+    "http://[fe80::1%25eth0]",
+    "http://[::ffff:1.2.3.4]",
+    "http://[::1",
     "https://bücher.example",
     "null",
     "",
@@ -496,6 +533,23 @@ test fn responses_dram_creates_and_negotiates_carry_cors_headers() Void!Str {
   let gzipped = checks.at(1).expect("gzip check")
   try testing::assert(gzipped.Header().Get("Content-Encoding") == "gzip", "not gzipped")
   try testing::assert(gzipped.Header().Values("Vary").size() == 2, "gzip Vary")
+
+  let big_preflight = httptest::NewRecorder()
+  let oversized = httptest::NewRequest("OPTIONS", "/echo", strings::NewReader("too large"))
+  oversized.Header.Set("Origin", APP_ORIGIN)
+  oversized.Header.Set("Access-Control-Request-Method", "POST")
+  handler.ServeHTTP(big_preflight, oversized)
+  try testing::assert(big_preflight.Code == 413, "oversized preflight {big_preflight.Code}")
+  try testing::assert(
+    big_preflight.Header().Get("Access-Control-Allow-Origin") == "" and big_preflight.Header().Values("Vary").size() == 3,
+    "oversized preflight headers",
+  )
+
+  let denied_stream = serve(handler, "GET", "/events-boom", ["Origin": "https://evil.example"])
+  try testing::assert(
+    denied_stream.Code == 500 and denied_stream.Header().Get("Access-Control-Allow-Origin") == "" and denied_stream.Header().Get("Vary") == "Origin",
+    "denied stream failure headers",
+  )
 
   let probe = serve(
     handler,

@@ -11,6 +11,7 @@ use go:fmt
 use go:io
 use go:net
 use go:net/http
+use go:net/netip
 use go:net/url
 use go:os
 use go:os/signal
@@ -711,43 +712,89 @@ private fn configured_origin(kind: Str, origin: Str) Str {
 }
 
 // An origin in the form browsers serialize it: lowercase
-// `scheme://host[:port]` without a default port. None for anything else,
-// including `null`, paths (even `/`), userinfo, queries, fragments, empty
-// or malformed ports, and non-ASCII hosts (use punycode).
+// `scheme://host[:port]`, the port without leading zeros and dropped when
+// it is the scheme's default (`http` 80, `https` 443), IPv6 addresses in
+// their shortest form. None for anything else, including `null`,
+// surrounding whitespace, paths (even `/`), userinfo, queries, fragments,
+// percent-escapes, empty or out-of-range ports, IPv6 zones, and non-ASCII
+// hosts (use punycode).
 private fn canonical_origin(origin: Str) Str? {
-  let trimmed = strings::TrimSpace(origin)
-  mut clean = trimmed != "" and not strings::ContainsAny(trimmed, "?#@\\")
-  for character in trimmed.runes() {
+  mut clean = origin != "" and not strings::ContainsAny(origin, "?#@%\\")
+  for character in origin.runes() {
     if character <= ' ' or character >= '\x7f' {
       clean = false
     }
   }
   match clean {
     true => {
-      match url::Parse(trimmed) {
+      match url::Parse(origin) {
         ok(parsed) => {
+          let malformed = parsed.Scheme == "" or parsed.Hostname() == "" or parsed.Path != "" or parsed.RawPath != "" or parsed.Opaque != "" or parsed.ForceQuery or strings::HasSuffix(parsed.Host, ":")
           let scheme = strings::ToLower(parsed.Scheme)
-          let host = strings::ToLower(parsed.Host)
-          let port = parsed.Port()
-          mut digits = true
-          for character in port.runes() {
-            if character < '0' or character > '9' {
-              digits = false
-            }
-          }
-          let malformed = scheme == "" or parsed.Hostname() == "" or parsed.Path != "" or parsed.RawPath != "" or parsed.Opaque != "" or parsed.ForceQuery or strings::HasSuffix(host, ":") or (not digits) or port.size() > 5
-          if malformed {
-            Maybe::new()
-          } else if scheme == "https" and port == "443" or scheme == "http" and port == "80" {
-            Maybe::new("{scheme}://{strings::TrimSuffix(host, ":{port}")}")
-          } else {
-            Maybe::new("{scheme}://{host}")
+          let port = canonical_port(scheme, parsed.Port())
+          match canonical_host(parsed.Hostname()) {
+            name => {
+              if malformed or port == "invalid" {
+                Maybe::new()
+              } else if port == "" {
+                Maybe::new("{scheme}://{name}")
+              } else {
+                Maybe::new("{scheme}://{name}:{port}")
+              }
+            },
+            _ => Maybe::new(),
           }
         },
         err(_) => Maybe::new(),
       }
     },
     false => Maybe::new(),
+  }
+}
+
+// A port without leading zeros, "" when absent or the scheme's default,
+// and "invalid" when out of range.
+private fn canonical_port(scheme: Str, port: Str) Str {
+  match port {
+    "" => "",
+    _ => {
+      match port.size() <= 5 {
+        true => {
+          match strconv::Atoi(port) {
+            ok(number) => {
+              if number < 1 or number > 65_535 {
+                "invalid"
+              } else if scheme == "https" and number == 443 or scheme == "http" and number == 80 {
+                ""
+              } else {
+                number.to_str()
+              }
+            },
+            err(_) => "invalid",
+          }
+        },
+        false => "invalid",
+      }
+    },
+  }
+}
+
+// A lowercase host name, or a bracketed IPv6 address in its shortest form.
+// None for IPv6 zones and IPv4-mapped addresses, which browsers don't send.
+private fn canonical_host(hostname: Str) Str? {
+  match strings::Contains(hostname, ":") {
+    true => {
+      match netip::ParseAddr(hostname) {
+        ok(address) => {
+          match address.Is6() and address.Zone() == "" and (not address.Is4In6()) {
+            true => Maybe::new("[{address.String()}]"),
+            false => Maybe::new(),
+          }
+        },
+        err(_) => Maybe::new(),
+      }
+    },
+    false => Maybe::new(strings::ToLower(hostname)),
   }
 }
 
@@ -842,7 +889,10 @@ private fn allowed_origin(headers: Headers, policy: Cors) Str? {
     true => {
       let origin = values.at(0).or("")
       if policy.any {
-        Maybe::new(origin)
+        match origin == "null" or canonical_origin(origin).is_some() {
+          true => Maybe::new(origin),
+          false => Maybe::new(),
+        }
       } else {
         match canonical_origin(origin) {
           canonical => {
@@ -865,9 +915,9 @@ private fn requested_headers(headers: Headers) [Str]? {
   mut names: [Str] = []
   mut valid = true
   for value in headers.values("Access-Control-Request-Headers") {
-    for part in strings::Split(value, ",") {
-      let name = strings::TrimSpace(part)
-      if name != "" {
+    if strings::TrimSpace(value) != "" {
+      for part in strings::Split(value, ",") {
+        let name = strings::TrimSpace(part)
         if valid_token(name) {
           names = append_unique(names, strings::ToLower(name))
         } else {
@@ -949,7 +999,13 @@ private fn apply_cors(response: Response, method: Str, headers: Headers, options
   match options.cors {
     policy => {
       if is_preflight(method, headers) {
-        response
+        // Answered by `preflight_response`, or a 400 or 413 for its body.
+        mut response = response
+        let preflight = &mut response
+        for name in ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"] {
+          add_vary(preflight, name)
+        }
+        preflight.*
       } else {
         mut response = response
         let decorated = &mut response
