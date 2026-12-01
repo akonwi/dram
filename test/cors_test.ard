@@ -1,0 +1,552 @@
+use ard/testing
+
+use dram/dram
+use go:net/http
+use go:net/http/httptest
+use go:strings
+
+let APP_ORIGIN = "https://app.example"
+let PREFLIGHT_VARY = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+
+fn serve(handler: http::Handler, method: Str, target: Str, headers: [Str: Str]) &mut httptest::ResponseRecorder {
+  let recorder = httptest::NewRecorder()
+  let request = httptest::NewRequest(method, target, strings::NewReader(""))
+  for name in headers.keys() {
+    request.Header.Set(name, headers.get(name).or(""))
+  }
+  handler.ServeHTTP(recorder, request)
+  recorder
+}
+
+fn request_with(method: Str, path: Str, headers: [Str: Str]) dram::Request {
+  let request = &mut dram::Request::new(method, path)
+  request.host = Maybe::new("api.example")
+  for name in headers.keys() {
+    request.headers.set(name, headers.get(name).or(""))
+  }
+  request.*
+}
+
+fn preflight(path: Str, origin: Str, method: Str, headers: Str) dram::Request {
+  let request = &mut request_with("OPTIONS", path, ["Origin": origin])
+  request.headers.set("Access-Control-Request-Method", method)
+  if headers != "" {
+    request.headers.set("Access-Control-Request-Headers", headers)
+  }
+  request.*
+}
+
+fn from(method: Str, path: Str, origin: Str) dram::Request {
+  request_with(method, path, ["Origin": origin, "Sec-Fetch-Site": "cross-site"])
+}
+
+fn acao(response: dram::Response) Str {
+  response.headers.get("Access-Control-Allow-Origin").or("")
+}
+
+fn varies_on_origin(response: dram::Response) Bool {
+  mut found = false
+  for value in response.headers.values("Vary") {
+    for part in strings::Split(value, ",") {
+      if strings::EqualFold(strings::TrimSpace(part), "Origin") {
+        found = true
+      }
+    }
+  }
+  found
+}
+
+fn api(ran: &mut [Str]) &mut dram::App {
+  let app = &mut dram::App::new()
+  app.use(fn(request, response, next) {
+    ran.push("middleware {request.method} {request.path}")
+    next.run(request, response)
+  })
+  app.get("/items", fn(request, response) {
+    response.text(200, "items")
+  })
+  app.post("/items", fn(request, response) {
+    response.text(201, "created")
+  })
+  app.get("/items/:id", fn(request, response) {
+    response.text(200, request.param("id").or(""))
+  })
+  app.get("/docs/", fn(request, response) {
+    response.text(200, "docs")
+  })
+  app.options("/items", fn(request, response) {
+    ran.push("options handler")
+    response.text(200, "options")
+  })
+  app
+}
+
+// Off by default
+
+test fn cors_is_off_by_default() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  let probe = app.handle(preflight("/items", APP_ORIGIN, "POST", "content-type"))
+  try testing::assert(probe.status == 200 and acao(probe) == "", "preflight was not routed")
+  try testing::assert(ran.size() == 2, "app OPTIONS handler did not run")
+  let get = app.handle(from("GET", "/items", APP_ORIGIN))
+  try testing::assert(acao(get) == "" and not varies_on_origin(get), "CORS headers without app.cors")
+  testing::pass()
+}
+
+// Preflights
+
+test fn allowed_preflights_are_answered_before_routing_and_middleware() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN, "http://localhost:5173"])
+  for path in ["/items", "/missing", "/docs", "/items/7/"] {
+    let response = app.handle(
+      preflight(path, APP_ORIGIN, "POST", "Content-Type, X-Custom,content-type"),
+    )
+    try testing::assert(response.status == 204, "{path}: preflight status {response.status}")
+    try testing::assert(acao(response) == APP_ORIGIN, "{path}: Allow-Origin {acao(response)}")
+    try testing::assert(
+      response.headers.get("Access-Control-Allow-Methods").or("") == "GET, HEAD, POST, PUT, PATCH, DELETE",
+      "default methods",
+    )
+    try testing::assert(
+      response.headers.get("Access-Control-Allow-Headers").or("") == "content-type, x-custom",
+      "requested headers not reflected: {response.headers.get("Access-Control-Allow-Headers").or("")}",
+    )
+    try testing::assert(response.headers.get("Access-Control-Max-Age").or("") == "7200", "max age")
+    try testing::assert(response.headers.get("Access-Control-Allow-Credentials").is_none(), "credentials")
+    try testing::assert(response.headers.get("Vary").or("") == PREFLIGHT_VARY, "preflight Vary")
+    try testing::assert(
+      response.headers.get("X-Content-Type-Options").or("") == "nosniff",
+      "preflight lacks security headers",
+    )
+    try testing::assert(response.body.size() == 0, "preflight has a body")
+  }
+  try testing::assert(ran.size() == 0, "middleware or handlers ran for preflights: {ran.size()}")
+  let no_headers = app.handle(preflight("/items", "http://localhost:5173", "GET", ""))
+  try testing::assert(
+    no_headers.status == 204 and no_headers.headers.get("Access-Control-Allow-Headers").is_none(),
+    "preflight without requested headers",
+  )
+  testing::pass()
+}
+
+test fn disallowed_preflights_get_403_without_cors_headers() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN], methods: ["GET", "POST"], headers: ["Content-Type"])
+  let cases = [
+    preflight("/items", "https://evil.example", "POST", ""),
+    preflight("/items", "null", "POST", ""),
+    preflight("/items", "https://app.example.evil", "POST", ""),
+    preflight("/items", APP_ORIGIN, "DELETE", ""),
+    preflight("/items", APP_ORIGIN, "post", ""),
+    preflight("/items", APP_ORIGIN, "POST, PUT", ""),
+    preflight("/items", APP_ORIGIN, "POST", "content-type, authorization"),
+    preflight("/items", APP_ORIGIN, "POST", "content type"),
+  ]
+  for request in cases {
+    let response = app.handle(request)
+    let label = "{request.headers.get("Origin").or("")} {request.headers.get("Access-Control-Request-Method").or("")} [{request.headers.get("Access-Control-Request-Headers").or("")}]"
+    try testing::assert(response.status == 403, "{label}: status {response.status}")
+    try testing::assert(acao(response) == "", "{label}: has Allow-Origin")
+    try testing::assert(response.headers.get("Access-Control-Allow-Methods").is_none(), "{label}: methods")
+    try testing::assert(response.headers.get("Vary").or("") == PREFLIGHT_VARY, "{label}: Vary")
+    try testing::assert(
+      strings::Contains(Str::from(response.body), "CORS preflight"),
+      "{label}: body {Str::from(response.body)}",
+    )
+  }
+  let two_origins = &mut preflight("/items", APP_ORIGIN, "POST", "")
+  two_origins.headers.add("Origin", "https://evil.example")
+  try testing::assert(app.handle(two_origins.*).status == 403, "two origins accepted")
+  let two_methods = &mut preflight("/items", APP_ORIGIN, "POST", "")
+  two_methods.headers.add("Access-Control-Request-Method", "GET")
+  try testing::assert(app.handle(two_methods.*).status == 403, "two methods accepted")
+  try testing::assert(ran.size() == 0, "middleware or handlers ran for rejected preflights")
+
+  let allowed = app.handle(preflight("/items", APP_ORIGIN, "POST", "CONTENT-TYPE"))
+  try testing::assert(allowed.status == 204, "configured header rejected")
+  try testing::assert(
+    allowed.headers.get("Access-Control-Allow-Headers").or("") == "content-type" and allowed.headers.get("Access-Control-Allow-Methods").or("") == "GET, POST",
+    "configured lists not sent",
+  )
+  testing::pass()
+}
+
+test fn plain_options_requests_are_routed() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN])
+  let response = app.handle(from("OPTIONS", "/items", APP_ORIGIN))
+  try testing::assert(response.status == 200 and Str::from(response.body) == "options", "not routed")
+  try testing::assert(acao(response) == APP_ORIGIN, "routed OPTIONS lacks Allow-Origin")
+  let no_origin = app.handle(
+    request_with("OPTIONS", "/items", ["Access-Control-Request-Method": "POST"]),
+  )
+  try testing::assert(no_origin.status == 200, "OPTIONS without Origin was treated as a preflight")
+  testing::pass()
+}
+
+// Actual responses
+
+test fn actual_responses_carry_cors_headers_for_allowed_origins() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN], expose_headers: ["ETag", "X-Total"])
+  let ok = app.handle(from("GET", "/items", APP_ORIGIN))
+  try testing::assert(ok.status == 200 and acao(ok) == APP_ORIGIN, "GET lacks Allow-Origin")
+  try testing::assert(varies_on_origin(ok), "GET lacks Vary: Origin")
+  try testing::assert(
+    ok.headers.get("Access-Control-Expose-Headers").or("") == "etag, x-total",
+    "expose headers: {ok.headers.get("Access-Control-Expose-Headers").or("")}",
+  )
+  try testing::assert(ok.headers.get("Access-Control-Allow-Credentials").is_none(), "credentials sent")
+  for request in [
+    from("GET", "/missing", APP_ORIGIN),
+    from("DELETE", "/items", APP_ORIGIN),
+    from("GET", "/docs", APP_ORIGIN),
+    from("HEAD", "/items", APP_ORIGIN),
+  ] {
+    let response = app.handle(request)
+    try testing::assert(
+      acao(response) == APP_ORIGIN and varies_on_origin(response),
+      "{request.method} {request.path} ({response.status}) lacks CORS headers",
+    )
+  }
+  let redirect = app.handle(from("GET", "/docs", APP_ORIGIN))
+  try testing::assert(redirect.status == 308, "trailing slash did not redirect")
+  let other = app.handle(from("GET", "/items", "https://evil.example"))
+  try testing::assert(acao(other) == "" and varies_on_origin(other), "other origin")
+  let none = app.handle(request_with("GET", "/items", [:]))
+  try testing::assert(acao(none) == "" and varies_on_origin(none), "no Origin lacks Vary: Origin")
+  testing::pass()
+}
+
+test fn dram_owns_the_cors_headers() Void!Str {
+  let app = &mut dram::App::new()
+  app.get("/wide", fn(request, response) {
+    response.headers.set("Access-Control-Allow-Origin", "*")
+    response.headers.set("Access-Control-Allow-Credentials", "true")
+    response.headers.set("Access-Control-Expose-Headers", "Set-Cookie")
+    response.headers.set("Vary", "Accept-Language")
+    response.text(200, "wide")
+  })
+  app.get("/varies", fn(request, response) {
+    response.headers.set("Vary", "*")
+    response.text(200, "varies")
+  })
+  app.cors(origins: [APP_ORIGIN])
+  let evil = app.handle(from("GET", "/wide", "https://evil.example"))
+  try testing::assert(acao(evil) == "", "handler widened Allow-Origin")
+  try testing::assert(
+    evil.headers.get("Access-Control-Allow-Credentials").is_none() and evil.headers.get("Access-Control-Expose-Headers").is_none(),
+    "handler CORS headers kept",
+  )
+  try testing::assert(
+    evil.headers.values("Vary").size() == 2 and varies_on_origin(evil),
+    "handler Vary not kept alongside Origin",
+  )
+  let allowed = app.handle(from("GET", "/wide", APP_ORIGIN))
+  try testing::assert(
+    acao(allowed) == APP_ORIGIN and allowed.headers.get("Access-Control-Allow-Credentials").is_none(),
+    "policy not applied over handler headers",
+  )
+  let star = app.handle(from("GET", "/varies", APP_ORIGIN))
+  try testing::assert(star.headers.values("Vary").size() == 1, "Vary: * gained Origin")
+  testing::pass()
+}
+
+test fn any_origin_sends_a_wildcard_to_everyone() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: ["*"])
+  for request in [
+    from("GET", "/items", APP_ORIGIN),
+    from("GET", "/items", "null"),
+    request_with("GET", "/items", [:]),
+    from("GET", "/missing", "https://anyone.example"),
+  ] {
+    let response = app.handle(request)
+    try testing::assert(acao(response) == "*", "{request.path}: Allow-Origin {acao(response)}")
+    try testing::assert(not varies_on_origin(response), "wildcard varies on Origin")
+  }
+  let probe = app.handle(preflight("/items", "null", "PUT", "authorization"))
+  try testing::assert(probe.status == 204 and acao(probe) == "*", "wildcard preflight")
+  try testing::assert(
+    probe.headers.get("Access-Control-Allow-Headers").or("") == "authorization",
+    "wildcard preflight headers",
+  )
+  testing::pass()
+}
+
+test fn credentials_are_sent_and_trusted_by_cross_origin_protection() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN], credentials: true)
+  let probe = app.handle(preflight("/items", APP_ORIGIN, "POST", "content-type"))
+  try testing::assert(
+    probe.headers.get("Access-Control-Allow-Credentials").or("") == "true",
+    "preflight lacks credentials",
+  )
+  let post = app.handle(from("POST", "/items", APP_ORIGIN))
+  try testing::assert(post.status == 201, "credentialed CORS origin rejected: {post.status}")
+  try testing::assert(
+    acao(post) == APP_ORIGIN and post.headers.get("Access-Control-Allow-Credentials").or("") == "true",
+    "actual response lacks credentials",
+  )
+  let evil = app.handle(from("POST", "/items", "https://evil.example"))
+  try testing::assert(evil.status == 403, "other origin accepted")
+
+  app.cross_origin_protection(trusted_origins: ["https://accounts.example"])
+  let still = app.handle(from("POST", "/items", APP_ORIGIN))
+  try testing::assert(still.status == 201, "trusted_origins dropped the CORS origins")
+  let accounts = app.handle(from("POST", "/items", "https://accounts.example"))
+  try testing::assert(accounts.status == 201, "trusted origin rejected")
+
+  app.cross_origin_protection(enabled: false)
+  let off = app.handle(from("POST", "/items", "https://evil.example"))
+  try testing::assert(off.status == 201, "CORS re-enabled cross-origin protection")
+  testing::pass()
+}
+
+test fn origins_without_credentials_are_not_trusted() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN])
+  let post = app.handle(from("POST", "/items", APP_ORIGIN))
+  try testing::assert(post.status == 403, "non-credentialed origin trusted")
+  try testing::assert(acao(post) == APP_ORIGIN, "403 is unreadable by the allowed origin")
+  app.cors(origins: ["*"])
+  let any = app.handle(from("POST", "/items", APP_ORIGIN))
+  try testing::assert(any.status == 403 and acao(any) == "*", "wildcard trusted")
+  app.cross_origin_protection(trusted_origins: [APP_ORIGIN])
+  app.cors(origins: [APP_ORIGIN])
+  let trusted = app.handle(from("POST", "/items", APP_ORIGIN))
+  try testing::assert(trusted.status == 201, "explicitly trusted origin rejected")
+  testing::pass()
+}
+
+test fn origins_are_matched_canonically() Void!Str {
+  let app = &mut dram::App::new()
+  app.get("/", fn(request, response) {
+    response.text(200, "ok")
+  })
+  app.cors(origins: ["HTTPS://App.Example:443", "http://localhost:80", "http://[::1]:8080"])
+  for origin in ["https://app.example", "http://localhost", "http://[::1]:8080", "HTTPS://APP.EXAMPLE"] {
+    let response = app.handle(from("GET", "/", origin))
+    try testing::assert(acao(response) == origin, "{origin} not matched")
+  }
+  for origin in [
+    "https://app.example:8443",
+    "http://app.example",
+    "https://app.example/",
+    "https://app.example.evil",
+    "https://evil-app.example",
+    "https://app.example@evil.example",
+    "null",
+    "",
+  ] {
+    let response = app.handle(from("GET", "/", origin))
+    try testing::assert(acao(response) == "", "{origin} matched")
+  }
+  app.cross_origin_protection(trusted_origins: ["https://accounts.example:443"])
+  app.post("/", fn(request, response) {
+    response.text(200, "posted")
+  })
+  let trusted = app.handle(from("POST", "/", "https://accounts.example"))
+  try testing::assert(trusted.status == 200, "trusted origin default port not normalized")
+  testing::pass()
+}
+
+test fn invalid_configuration_panics() Void!Str {
+  let app = &mut dram::App::new()
+  for origin in [
+    "app.example",
+    "https://app.example/",
+    "https://app.example/path",
+    "https://app.example?x",
+    "https://u@app.example",
+    "https://",
+    "https://:8080",
+    "https://app.example:",
+    "https://app.example:99999999",
+    "https://bücher.example",
+    "null",
+    "",
+  ] {
+    let invalid = unsafe {
+      app.cors(origins: [origin])
+    }
+    try testing::assert(invalid.is_err(), "invalid CORS origin accepted: {origin}")
+  }
+  let star_credentials = unsafe {
+    app.cors(origins: ["*"], credentials: true)
+  }
+  try testing::assert(star_credentials.is_err(), "* with credentials accepted")
+  let star_mixed = unsafe {
+    app.cors(origins: ["*", APP_ORIGIN])
+  }
+  try testing::assert(star_mixed.is_err(), "* mixed with origins accepted")
+  let negative = unsafe {
+    app.cors(origins: [APP_ORIGIN], max_age: -1)
+  }
+  try testing::assert(negative.is_err(), "negative max_age accepted")
+  let method = unsafe {
+    app.cors(origins: [APP_ORIGIN], methods: ["GET POST"])
+  }
+  try testing::assert(method.is_err(), "invalid method accepted")
+  let header = unsafe {
+    app.cors(origins: [APP_ORIGIN], headers: ["Content Type"])
+  }
+  try testing::assert(header.is_err(), "invalid header accepted")
+  let exposed = unsafe {
+    app.cors(origins: [APP_ORIGIN], expose_headers: ["X:Y"])
+  }
+  try testing::assert(exposed.is_err(), "invalid exposed header accepted")
+  testing::pass()
+}
+
+test fn options_customize_and_empty_origins_turn_cors_off() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.cors(origins: [APP_ORIGIN], max_age: 0, headers: [])
+  let probe = app.handle(preflight("/items", APP_ORIGIN, "GET", ""))
+  try testing::assert(probe.status == 204, "preflight rejected")
+  try testing::assert(probe.headers.get("Access-Control-Max-Age").or("") == "0", "max_age 0 not sent")
+  try testing::assert(probe.headers.get("Access-Control-Allow-Headers").is_none(), "empty headers sent")
+  let header = app.handle(preflight("/items", APP_ORIGIN, "GET", "x-custom"))
+  try testing::assert(header.status == 403, "header allowed by empty list")
+
+  app.cors(origins: [])
+  let off = app.handle(preflight("/items", APP_ORIGIN, "POST", ""))
+  try testing::assert(off.status == 200 and acao(off) == "", "origins: [] did not turn CORS off")
+  let get = app.handle(from("GET", "/items", APP_ORIGIN))
+  try testing::assert(not varies_on_origin(get), "Vary: Origin with CORS off")
+  testing::pass()
+}
+
+// Network delivery
+
+test fn responses_dram_creates_and_negotiates_carry_cors_headers() Void!Str {
+  let app = &mut dram::App::new()
+  app.set_max_body_bytes(4)
+  app.compress(min_bytes: 1)
+  app.on_panic(fn(report) {})
+  app.post("/echo", fn(request, response) {
+    response.bytes(200, request.body)
+  })
+  app.get("/boom", fn(request, response) {
+    panic("boom")
+  })
+  app.get("/doc", fn(request, response) {
+    response.headers.set("ETag", "\"v1\"")
+    response.text(200, strings::Repeat("doc ", 40))
+  })
+  app.get("/events", fn(request, response) {
+    response.sse(fn(events) {
+      events.send(data: "hi")
+    })
+  })
+  app.get("/events-boom", fn(request, response) {
+    response.sse(fn(events) {
+      panic("before commit")
+    })
+  })
+  app.cors(origins: [APP_ORIGIN], credentials: true)
+  let handler: http::Handler = app.*
+
+  let recorder = httptest::NewRecorder()
+  let large = httptest::NewRequest("POST", "/echo", strings::NewReader("too large"))
+  large.Header.Set("Origin", APP_ORIGIN)
+  handler.ServeHTTP(recorder, large)
+  try testing::assert(recorder.Code == 413, "413 status {recorder.Code}")
+  try testing::assert(
+    recorder.Header().Get("Access-Control-Allow-Origin") == APP_ORIGIN,
+    "413 lacks CORS",
+  )
+  try testing::assert(recorder.Header().Get("Vary") == "Origin", "413 lacks Vary")
+
+  let checks = [
+    serve(handler, "GET", "/boom", ["Origin": APP_ORIGIN]),
+    serve(handler, "GET", "/doc", ["Origin": APP_ORIGIN, "Accept-Encoding": "gzip"]),
+    serve(handler, "GET", "/doc", ["Origin": APP_ORIGIN, "If-None-Match": "\"v1\""]),
+    serve(handler, "GET", "/events", ["Origin": APP_ORIGIN]),
+    serve(handler, "GET", "/events-boom", ["Origin": APP_ORIGIN]),
+  ]
+  let expected = [500, 200, 304, 200, 500]
+  mut index = 0
+  for recorded in checks {
+    let label = "check {index} ({recorded.Code})"
+    try testing::assert(recorded.Code == expected.at(index).or(0), "{label}: wrong status")
+    try testing::assert(
+      recorded.Header().Get("Access-Control-Allow-Origin") == APP_ORIGIN and recorded.Header().Get("Access-Control-Allow-Credentials") == "true",
+      "{label}: lacks CORS headers",
+    )
+    mut origin_vary = false
+    for value in recorded.Header().Values("Vary") {
+      if strings::Contains(value, "Origin") {
+        origin_vary = true
+      }
+    }
+    try testing::assert(origin_vary, "{label}: lacks Vary: Origin")
+    index =+ 1
+  }
+  let gzipped = checks.at(1).expect("gzip check")
+  try testing::assert(gzipped.Header().Get("Content-Encoding") == "gzip", "not gzipped")
+  try testing::assert(gzipped.Header().Values("Vary").size() == 2, "gzip Vary")
+
+  let probe = serve(
+    handler,
+    "OPTIONS",
+    "/echo",
+    ["Origin": APP_ORIGIN, "Access-Control-Request-Method": "POST"],
+  )
+  try testing::assert(probe.Code == 204 and probe.Body.Len() == 0, "network preflight")
+  try testing::assert(
+    probe.Header().Get("Access-Control-Allow-Credentials") == "true",
+    "network preflight credentials",
+  )
+  testing::pass()
+}
+
+// Custom rejection
+
+test fn cross_origin_denied_replaces_the_rejection() Void!Str {
+  let ran: &mut [Str] = &mut []
+  let app = api(ran)
+  app.post("/things/:id", fn(request, response) {
+    response.text(200, "thing")
+  })
+  app.cross_origin_denied(fn(request, response) {
+    ran.push("denied {request.param("id").or("-")} {response.status}")
+    response.json(403, ["error": "cross-origin request"])
+  })
+  let denied = app.handle(from("POST", "/things/9", "https://evil.example"))
+  try testing::assert(denied.status == 403, "status {denied.status}")
+  try testing::assert(
+    Str::from(denied.body) == "{{\"error\":\"cross-origin request\"}}",
+    "body {Str::from(denied.body)}",
+  )
+  try testing::assert(
+    denied.headers.get("X-Content-Type-Options").or("") == "nosniff",
+    "denied lacks security headers",
+  )
+  try testing::assert(ran.size() == 1, "middleware ran or handler skipped: {ran.size()}")
+  try testing::assert(ran.at(0).or("") == "denied 9 403", "handler saw {ran.at(0).or("")}")
+
+  let keep = &mut dram::App::new()
+  keep.post("/x", fn(request, response) {
+    response.text(200, "x")
+  })
+  keep.cross_origin_denied(fn(request, response) {
+    response.headers.set("X-Denied", "yes")
+  })
+  let kept = keep.handle(from("POST", "/x", "https://evil.example"))
+  try testing::assert(
+    kept.status == 403 and Str::from(kept.body) == "Forbidden: cross-origin request" and kept.headers.get("X-Denied").or("") == "yes",
+    "default rejection not preset",
+  )
+  testing::pass()
+}

@@ -26,6 +26,7 @@ let DEFAULT_MAX_HEADER_BYTES = DEFAULT_MAX_BODY_BYTES
 let DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000
 let DEFAULT_COMPRESSION_MIN_BYTES = 1024
 let GZIP_CACHE_ENTRIES = 512
+let DEFAULT_CORS_MAX_AGE = 7200
 
 private fn error_message(error: Error) Str {
   error.error()
@@ -196,6 +197,7 @@ private struct ServeOptions {
   compression: Compression?,
   security: Headers?,
   cross_origin: CrossOrigin?,
+  cors: Cors?,
   redirect_trailing_slash: Bool,
 }
 
@@ -627,18 +629,30 @@ private struct CrossOrigin {
   trusted: [Str],
 }
 
-private fn cross_origin_settings(stored: Any?) CrossOrigin? {
-  match stored {
-    boxed => {
-      let settings = unsafe::cast<CrossOrigin>(
-        boxed,
-      ).expect("invalid internal cross-origin settings")
-      match settings.enabled {
-        true => Maybe::new(settings),
-        false => Maybe::new(),
+// The cross-origin check's settings, with the origins of a credentialed
+// CORS policy trusted too: those origins can already make any credentialed
+// request, so the two lists can't drift.
+private fn cross_origin_settings(stored: Any?, cors: Cors?) CrossOrigin? {
+  let configured = match stored {
+    boxed => unsafe::cast<CrossOrigin>(boxed).expect("invalid internal cross-origin settings"),
+    _ => CrossOrigin{enabled: true, trusted: []},
+  }
+  match configured.enabled {
+    true => {
+      mut trusted = configured.trusted
+      match cors {
+        policy => {
+          if policy.credentials {
+            for origin in policy.origins {
+              trusted = append_unique(trusted, origin)
+            }
+          }
+        },
+        _ => (),
       }
+      Maybe::new(CrossOrigin{enabled: true, trusted: trusted})
     },
-    _ => Maybe::new(CrossOrigin{enabled: true, trusted: []}),
+    false => Maybe::new(),
   }
 }
 
@@ -675,20 +689,335 @@ private fn origin_host(origin: Str) Str {
 }
 
 private fn origin_trusted(origin: Str, settings: CrossOrigin) Bool {
-  list_contains(settings.trusted, strings::ToLower(strings::TrimSpace(origin)))
+  match canonical_origin(origin) {
+    canonical => list_contains(settings.trusted, canonical),
+    _ => false,
+  }
 }
 
 private fn normalize_trusted_origin(origin: Str) Str {
-  let invalid = "trusted origin must be scheme://host[:port] with no path, query, or fragment: {strconv::Quote(origin)}"
-  match url::Parse(origin) {
-    ok(parsed) => {
-      if parsed.Scheme == "" or parsed.Host == "" or parsed.Path != "" or parsed.Opaque != "" or strings::ContainsAny(origin, "?#@") {
-        panic(invalid)
-      }
-      strings::ToLower(origin)
+  configured_origin("trusted origin", origin)
+}
+
+private fn configured_origin(kind: Str, origin: Str) Str {
+  match canonical_origin(origin) {
+    canonical => canonical,
+    _ => {
+      panic(
+        "{kind} must be scheme://host[:port] in ASCII with no path, query, or fragment: {strconv::Quote(origin)}",
+      )
     },
-    err(_) => panic(invalid),
   }
+}
+
+// An origin in the form browsers serialize it: lowercase
+// `scheme://host[:port]` without a default port. None for anything else,
+// including `null`, paths (even `/`), userinfo, queries, fragments, empty
+// or malformed ports, and non-ASCII hosts (use punycode).
+private fn canonical_origin(origin: Str) Str? {
+  let trimmed = strings::TrimSpace(origin)
+  mut clean = trimmed != "" and not strings::ContainsAny(trimmed, "?#@\\")
+  for character in trimmed.runes() {
+    if character <= ' ' or character >= '\x7f' {
+      clean = false
+    }
+  }
+  match clean {
+    true => {
+      match url::Parse(trimmed) {
+        ok(parsed) => {
+          let scheme = strings::ToLower(parsed.Scheme)
+          let host = strings::ToLower(parsed.Host)
+          let port = parsed.Port()
+          mut digits = true
+          for character in port.runes() {
+            if character < '0' or character > '9' {
+              digits = false
+            }
+          }
+          let malformed = scheme == "" or parsed.Hostname() == "" or parsed.Path != "" or parsed.RawPath != "" or parsed.Opaque != "" or parsed.ForceQuery or strings::HasSuffix(host, ":") or (not digits) or port.size() > 5
+          if malformed {
+            Maybe::new()
+          } else if scheme == "https" and port == "443" or scheme == "http" and port == "80" {
+            Maybe::new("{scheme}://{strings::TrimSuffix(host, ":{port}")}")
+          } else {
+            Maybe::new("{scheme}://{host}")
+          }
+        },
+        err(_) => Maybe::new(),
+      }
+    },
+    false => Maybe::new(),
+  }
+}
+
+// The app's CORS policy. `origins` holds canonical origins; `any` is the
+// `["*"]` policy. `headers` is none when requested headers are reflected.
+private struct Cors {
+  any: Bool,
+  origins: [Str],
+  credentials: Bool,
+  methods: [Str],
+  headers: [Str]?,
+  expose_headers: [Str],
+  max_age: Int,
+}
+
+private fn cors_settings(stored: Any?) Cors? {
+  match stored {
+    boxed => Maybe::new(unsafe::cast<Cors>(boxed).expect("invalid internal CORS settings")),
+    _ => Maybe::new(),
+  }
+}
+
+private fn cors_policy(
+  origins: [Str],
+  credentials: Bool,
+  methods: [Str],
+  headers: [Str]?,
+  expose_headers: [Str],
+  max_age: Int,
+) Cors {
+  let any = list_contains(origins, "*")
+  if any and origins.size() > 1 {
+    panic("CORS origins cannot combine \"*\" with other origins")
+  }
+  if any and credentials {
+    panic("CORS credentials cannot be used with origins [\"*\"]; list the origins")
+  }
+  if max_age < 0 {
+    panic("CORS max_age cannot be negative")
+  }
+  mut canonical: [Str] = []
+  if not any {
+    for origin in origins {
+      canonical = append_unique(canonical, configured_origin("CORS origin", origin))
+    }
+  }
+  mut allowed_methods: [Str] = []
+  for method in methods {
+    if not valid_token(method) {
+      panic("invalid CORS method: {strconv::Quote(method)}")
+    }
+    allowed_methods = append_unique(allowed_methods, method)
+  }
+  let allowed_headers = match headers {
+    names => Maybe::new(cors_header_names("CORS header", names)),
+    _ => Maybe::new(),
+  }
+  Cors{
+    any: any,
+    origins: canonical,
+    credentials: credentials,
+    methods: allowed_methods,
+    headers: allowed_headers,
+    expose_headers: cors_header_names("CORS exposed header", expose_headers),
+    max_age: max_age,
+  }
+}
+
+// Header names validated as tokens, lowercased, and deduplicated.
+private fn cors_header_names(kind: Str, names: [Str]) [Str] {
+  mut result: [Str] = []
+  for name in names {
+    let trimmed = strings::TrimSpace(name)
+    if not valid_token(trimmed) {
+      panic("invalid {kind} name: {strconv::Quote(name)}")
+    }
+    result = append_unique(result, strings::ToLower(trimmed))
+  }
+  result
+}
+
+// A browser's CORS preflight: `OPTIONS` with `Origin` and
+// `Access-Control-Request-Method`. Plain `OPTIONS` requests are routed.
+private fn is_preflight(method: Str, headers: Headers) Bool {
+  method == "OPTIONS" and headers.values("Origin").size() > 0 and headers.values("Access-Control-Request-Method").size() > 0
+}
+
+// The single `Origin` of a request when the policy allows it.
+private fn allowed_origin(headers: Headers, policy: Cors) Str? {
+  let values = headers.values("Origin")
+  match values.size() == 1 {
+    true => {
+      let origin = values.at(0).or("")
+      if policy.any {
+        Maybe::new(origin)
+      } else {
+        match canonical_origin(origin) {
+          canonical => {
+            match list_contains(policy.origins, canonical) {
+              true => Maybe::new(origin),
+              false => Maybe::new(),
+            }
+          },
+          _ => Maybe::new(),
+        }
+      }
+    },
+    false => Maybe::new(),
+  }
+}
+
+// The headers a preflight asks for, lowercased and deduplicated, or none
+// when one isn't a valid header name.
+private fn requested_headers(headers: Headers) [Str]? {
+  mut names: [Str] = []
+  mut valid = true
+  for value in headers.values("Access-Control-Request-Headers") {
+    for part in strings::Split(value, ",") {
+      let name = strings::TrimSpace(part)
+      if name != "" {
+        if valid_token(name) {
+          names = append_unique(names, strings::ToLower(name))
+        } else {
+          valid = false
+        }
+      }
+    }
+  }
+  match valid {
+    true => Maybe::new(names),
+    false => Maybe::new(),
+  }
+}
+
+// Answer a preflight: 204 with the policy when its origin, method, and
+// headers are allowed, and 403 without CORS headers otherwise.
+private fn preflight_response(request: Request, policy: Cors) Response {
+  let response = &mut Response::new()
+  response.headers.set(
+    "Vary",
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+  )
+  let methods = request.headers.values("Access-Control-Request-Method")
+  let method = strings::TrimSpace(methods.at(0).or(""))
+  let method_allowed = methods.size() == 1 and valid_token(method) and list_contains(policy.methods, method)
+  let requested = requested_headers(request.headers)
+  mut headers_allowed = requested.is_some()
+  for name in requested.or([]) {
+    match policy.headers {
+      allowed => {
+        if not list_contains(allowed, name) {
+          headers_allowed = false
+        }
+      },
+      _ => (),
+    }
+  }
+  let origin = match method_allowed and headers_allowed {
+    true => allowed_origin(request.headers, policy),
+    false => Maybe::new(),
+  }
+  match origin {
+    allowed => {
+      response.status = 204
+      response.headers.set(
+        "Access-Control-Allow-Origin",
+        match policy.any {
+          true => "*",
+          false => allowed,
+        },
+      )
+      if policy.credentials {
+        response.headers.set("Access-Control-Allow-Credentials", "true")
+      }
+      mut methods_list = policy.methods
+      if methods_list.size() > 0 {
+        response.headers.set("Access-Control-Allow-Methods", strings::Join(&mut methods_list, ", "))
+      }
+      mut allowed_headers = policy.headers.or(requested.or([]))
+      if allowed_headers.size() > 0 {
+        response.headers.set(
+          "Access-Control-Allow-Headers",
+          strings::Join(&mut allowed_headers, ", "),
+        )
+      }
+      response.headers.set("Access-Control-Max-Age", policy.max_age.to_str())
+    },
+    _ => response.text(403, "Forbidden: CORS preflight"),
+  }
+  response.*
+}
+
+// Apply the CORS policy at delivery. Dram owns the response's
+// Access-Control-Allow-Origin, -Allow-Credentials, and -Expose-Headers, so
+// a handler can't widen the policy. Explicit origin lists vary every
+// response on `Origin`; `["*"]` sends the same header to everyone.
+// Preflights were answered whole by `preflight_response`.
+private fn apply_cors(response: Response, method: Str, headers: Headers, options: ServeOptions) Response {
+  match options.cors {
+    policy => {
+      if is_preflight(method, headers) {
+        response
+      } else {
+        mut response = response
+        let decorated = &mut response
+        decorated.headers.delete("Access-Control-Allow-Origin")
+        decorated.headers.delete("Access-Control-Allow-Credentials")
+        decorated.headers.delete("Access-Control-Expose-Headers")
+        if not policy.any {
+          add_vary(decorated, "Origin")
+        }
+        let origin = match policy.any {
+          true => Maybe::new("*"),
+          false => allowed_origin(headers, policy),
+        }
+        match origin {
+          allowed => {
+            decorated.headers.set("Access-Control-Allow-Origin", allowed)
+            if policy.credentials {
+              decorated.headers.set("Access-Control-Allow-Credentials", "true")
+            }
+            mut exposed = policy.expose_headers
+            if exposed.size() > 0 {
+              decorated.headers.set(
+                "Access-Control-Expose-Headers",
+                strings::Join(&mut exposed, ", "),
+              )
+            }
+          },
+          _ => (),
+        }
+        decorated.*
+      }
+    },
+    _ => response,
+  }
+}
+
+// Dram's defaults for a response at delivery: security headers, then CORS.
+private fn apply_delivery_defaults(
+  response: Response,
+  method: Str,
+  headers: Headers,
+  options: ServeOptions,
+) Response {
+  apply_cors(apply_security_defaults(response, options), method, headers, options)
+}
+
+private fn add_vary(response: &mut Response, name: Str) {
+  let values = response.headers.values("Vary")
+  if (not has_directive(values, name)) and not has_directive(values, "*") {
+    response.headers.add("Vary", name)
+  }
+}
+
+// Carry the CORS headers of a response that failed to deliver to its
+// replacement, so the browser can read the error.
+private fn copy_cors_headers(from: Headers, to: Response) Response {
+  mut to = to
+  let copied = &mut to
+  for name in ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Expose-Headers"] {
+    match from.get(name) {
+      value => copied.headers.set(name, value),
+      _ => (),
+    }
+  }
+  for value in from.values("Vary") {
+    copied.headers.add("Vary", value)
+  }
+  copied.*
 }
 
 private fn forbidden_cross_origin() Response {
@@ -914,33 +1243,45 @@ struct App {
   _security: Any?,
   _cross_origin: Any?,
   _redirect_trailing_slash: Bool?,
+  _cors: Any?,
+  _cross_origin_denied_handler: Handler?,
 }
 
 private struct FallbackHandlers {
   not_found: Handler?,
   method_not_allowed: Handler?,
+  cross_origin_denied: Handler?,
+}
+
+private fn fallback_handlers(app: App) FallbackHandlers {
+  FallbackHandlers{
+    not_found: app._not_found_handler,
+    method_not_allowed: app._method_not_allowed_handler,
+    cross_origin_denied: app._cross_origin_denied_handler,
+  }
+}
+
+private fn serve_options(app: App, complete: CompletionObserver?) ServeOptions {
+  let cors = cors_settings(app._cors)
+  ServeOptions{
+    panic: app._panic_observer,
+    complete: complete,
+    compression: compression_settings(app._compression),
+    security: security_settings(app._security),
+    cross_origin: cross_origin_settings(app._cross_origin, cors),
+    cors: cors,
+    redirect_trailing_slash: app._redirect_trailing_slash.or(true),
+  }
 }
 
 impl http::Handler for App {
   fn serve_h_t_t_p(writer: http::ResponseWriter, raw_request: &mut http::Request) {
-    let fallback_handlers = FallbackHandlers{
-      not_found: self._not_found_handler,
-      method_not_allowed: self._method_not_allowed_handler,
-    }
-    let options = ServeOptions{
-      panic: self._panic_observer,
-      complete: self._completion_observer,
-      compression: compression_settings(self._compression),
-      security: security_settings(self._security),
-      cross_origin: cross_origin_settings(self._cross_origin),
-      redirect_trailing_slash: self._redirect_trailing_slash.or(true),
-    }
     serve_observed(
       self.middleware_handlers,
       self.routes,
-      fallback_handlers,
+      fallback_handlers(self),
       self.max_body_bytes,
-      options,
+      serve_options(self, self._completion_observer),
       writer,
       raw_request,
     )
@@ -960,6 +1301,8 @@ fn App::new() App {
     _security: Maybe::new(),
     _cross_origin: Maybe::new(),
     _redirect_trailing_slash: Maybe::new(true),
+    _cors: Maybe::new(),
+    _cross_origin_denied_handler: Maybe::new(),
   }
 }
 
@@ -1048,6 +1391,48 @@ impl App {
     self._cross_origin = Maybe::new<Any>(CrossOrigin{enabled: enabled.or(true), trusted: trusted.*})
   }
 
+  // Replace the response to requests rejected by cross-origin request
+  // protection. The response arrives as the default 403, route parameters
+  // are set when a route matched, and middleware doesn't run.
+  fn mut cross_origin_denied(handler: Handler) {
+    self._cross_origin_denied_handler = Maybe::new(handler)
+  }
+
+  // Let browsers on other origins call the app (CORS). Off by default.
+  // `origins` are exact `scheme://host[:port]` values, or `["*"]` for any
+  // origin without credentials; `[]` turns CORS off. Dram answers allowed
+  // preflights with 204 before routing and middleware, rejects other
+  // preflights with 403, and sets Access-Control-Allow-Origin (plus
+  // -Credentials and -Expose-Headers) on every response to an allowed
+  // origin, replacing any a handler set. With `credentials: true` the
+  // origins are also trusted by cross-origin request protection.
+  // Defaults: methods GET, HEAD, POST, PUT, PATCH, DELETE; the headers a
+  // preflight asks for; no exposed headers; max_age 7200 seconds.
+  fn mut cors(
+    origins: [Str],
+    credentials: Bool?,
+    methods: [Str]?,
+    headers: [Str]?,
+    expose_headers: [Str]?,
+    max_age: Int?,
+  ) {
+    match origins.size() {
+      0 => { self._cors = Maybe::new() },
+      _ => {
+        self._cors = Maybe::new<Any>(
+          cors_policy(
+            origins,
+            credentials.or(false),
+            methods.or(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+            headers,
+            expose_headers.or([]),
+            max_age.or(DEFAULT_CORS_MAX_AGE),
+          ),
+        )
+      },
+    }
+  }
+
   // Redirect a request whose path matches no route to the same path with
   // its trailing slash added or removed, when that path has a route for the
   // request's method. The redirect is a 308 that keeps the query string.
@@ -1103,23 +1488,12 @@ impl App {
   }
 
   fn handle(request: Request) Response {
-    let fallback_handlers = FallbackHandlers{
-      not_found: self._not_found_handler,
-      method_not_allowed: self._method_not_allowed_handler,
-    }
     handle_bounded(
       self.middleware_handlers,
       self.routes,
-      fallback_handlers,
+      fallback_handlers(self),
       self.max_body_bytes,
-      ServeOptions{
-        panic: self._panic_observer,
-        complete: Maybe::new(),
-        compression: compression_settings(self._compression),
-        security: security_settings(self._security),
-        cross_origin: cross_origin_settings(self._cross_origin),
-        redirect_trailing_slash: self._redirect_trailing_slash.or(true),
-      },
+      serve_options(self, Maybe::new()),
       request,
     )
   }
@@ -1212,6 +1586,8 @@ private fn snapshot_app(app: App) App {
     _security: app._security,
     _cross_origin: app._cross_origin,
     _redirect_trailing_slash: app._redirect_trailing_slash,
+    _cors: app._cors,
+    _cross_origin_denied_handler: app._cross_origin_denied_handler,
   }
 }
 
@@ -1604,7 +1980,10 @@ private fn serve_http(
       raw_request.Method,
       raw_request.URL.Path,
       raw_request.Context(),
-      finalize_response(raw_request.Method, apply_security_defaults(payload_too_large(), options)),
+      finalize_response(
+        raw_request.Method,
+        apply_delivery_defaults(payload_too_large(), raw_request.Method, headers.*, options),
+      ),
       options,
       record,
     )
@@ -1621,7 +2000,7 @@ private fn serve_http(
             raw_request.Context(),
             finalize_response(
               raw_request.Method,
-              apply_security_defaults(payload_too_large(), options),
+              apply_delivery_defaults(payload_too_large(), raw_request.Method, headers.*, options),
             ),
             options,
             record,
@@ -1661,7 +2040,10 @@ private fn serve_http(
           raw_request.Method,
           raw_request.URL.Path,
           raw_request.Context(),
-          finalize_response(raw_request.Method, apply_security_defaults(bad_request(), options)),
+          finalize_response(
+            raw_request.Method,
+            apply_delivery_defaults(bad_request(), raw_request.Method, headers.*, options),
+          ),
           options,
           record,
         )
@@ -1679,18 +2061,33 @@ private fn handle_bounded(
   request: Request,
 ) Response {
   if request.body.size() > max_body_bytes {
-    finalize_safely(request.method, apply_security_defaults(payload_too_large(), options))
+    finalize_safely(
+      request.method,
+      apply_delivery_defaults(payload_too_large(), request.method, request.headers, options),
+    )
   } else {
     let response = handle_safely(middleware_handlers, routes, fallback_handlers, options, request)
     match unsafe {
       finalize_response(
         request.method,
-        negotiate(request, apply_security_defaults(response, options), options.compression),
+        negotiate(
+          request,
+          apply_delivery_defaults(response, request.method, request.headers, options),
+          options.compression,
+        ),
       )
     } {
       ok(finalized) => finalized,
       err(_) => {
-        finalize_response(request.method, apply_security_defaults(internal_server_error(), options))
+        finalize_response(
+          request.method,
+          apply_delivery_defaults(
+            internal_server_error(),
+            request.method,
+            request.headers,
+            options,
+          ),
+        )
       },
     }
   }
@@ -1934,14 +2331,7 @@ private fn handle_safely(
   let trace = &mut PanicTrace{completed: false, stack: ""}
   match unsafe {
     trace_panics(trace, fn() {
-      handle_request(
-        middleware_handlers,
-        routes,
-        fallback_handlers,
-        options.cross_origin,
-        options.redirect_trailing_slash,
-        request,
-      )
+      handle_request(middleware_handlers, routes, fallback_handlers, options, request)
     })
   } {
     ok(response) => response,
@@ -2070,8 +2460,30 @@ private fn handle_request(
   middleware_handlers: [Middleware],
   routes: [Route],
   fallback_handlers: FallbackHandlers,
-  cross_origin: CrossOrigin?,
-  redirect_trailing_slash: Bool,
+  options: ServeOptions,
+  request: Request,
+) Response {
+  let preflight = match options.cors {
+    policy => {
+      match is_preflight(request.method, request.headers) {
+        true => Maybe::new(policy),
+        false => Maybe::new(),
+      }
+    },
+    _ => Maybe::new(),
+  }
+  match preflight {
+    policy => preflight_response(request, policy),
+    _ => route_request(middleware_handlers, routes, fallback_handlers, options, request),
+  }
+}
+
+// Route and dispatch a request that isn't a CORS preflight.
+private fn route_request(
+  middleware_handlers: [Middleware],
+  routes: [Route],
+  fallback_handlers: FallbackHandlers,
+  options: ServeOptions,
   request: Request,
 ) Response {
   mut request = request
@@ -2094,7 +2506,7 @@ private fn handle_request(
     response.headers.set("Allow", strings::Join(&mut allowed_methods, ", "))
     selected_handler = fallback_handlers.method_not_allowed
   } else {
-    let redirect = match redirect_trailing_slash {
+    let redirect = match options.redirect_trailing_slash {
       true => trailing_slash_redirect(routes, request),
       false => Maybe::new(),
     }
@@ -2110,15 +2522,20 @@ private fn handle_request(
       route_index,
     ).expect("matched route index is in bounds").allow_cross_origin.or(false)
   }
-  let rejected = match cross_origin {
+  let rejected = match options.cross_origin {
     settings => (not exempt) and cross_origin_rejected(request, settings),
     _ => false,
   }
+  let routed_request = &mut request
+  routed_request.path_params = route_params
   if rejected {
-    forbidden_cross_origin()
+    let denied = &mut forbidden_cross_origin()
+    match fallback_handlers.cross_origin_denied {
+      handler => handler(routed_request.*, denied),
+      _ => (),
+    }
+    denied.*
   } else {
-    let routed_request = &mut request
-    routed_request.path_params = route_params
     dispatch(selected_middleware.*, 0, selected_handler, routed_request.*, response)
     response.*
   }
@@ -2556,7 +2973,13 @@ private fn deliver_sse_response(
       } else {
         write_http_response(
           writer,
-          finalize_response("GET", apply_security_defaults(internal_server_error(), options)),
+          finalize_response(
+            "GET",
+            copy_cors_headers(
+              response.headers,
+              apply_security_defaults(internal_server_error(), options),
+            ),
+          ),
           record,
         )
       }
