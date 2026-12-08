@@ -191,7 +191,7 @@ func (e *Entry) CopyHeaders() http.Header  { return e.headers.Clone() }
 func (e *Entry) CopyBody() []byte          { return bytes.Clone(e.body) }
 func (e *Entry) SameBody(body []byte) bool { return bytes.Equal(e.body, body) }
 
-func (e *Entry) Render(coding string) ([]byte, string) {
+func (e *Entry) Render(coding string, negotiated bool) ([]byte, string) {
 	c := e.owner
 	c.mu.Lock()
 	v, hit := e.variants[coding]
@@ -205,7 +205,11 @@ func (e *Entry) Render(coding string) ([]byte, string) {
 		if !hit {
 			v.body = e.body
 			if coding != "identity" {
-				v.body = ownedBytes(Encode(coding, e.body))
+				if negotiated {
+					v.body = ownedBytes(EncodeNegotiated(coding, e.body))
+				} else {
+					v.body = ownedBytes(Encode(coding, e.body))
+				}
 			}
 			v.etag = RepresentationETag(coding, v.body)
 			size := len(v.etag)

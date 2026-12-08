@@ -2336,13 +2336,13 @@ private fn negotiate_representation(
   } else {
     match memo {
       entry => {
-        let body, etag = entry.Render(coding)
+        let body, etag = entry.Render(coding, codes.is_some())
         selected.body = body
         selected.headers.set("ETag", etag)
       },
       _ => {
         if coding != "identity" {
-          selected.body = delivery::Encode(coding, selected.body)
+          selected.body = delivery::EncodeNegotiated(coding, selected.body)
           if selected.headers.get("ETag").is_some() {
             selected.headers.set("ETag", delivery::RepresentationETag(coding, selected.body))
           }

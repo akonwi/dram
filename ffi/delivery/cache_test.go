@@ -37,9 +37,9 @@ func TestCacheLimitsOwnedDataAndTTL(t *testing.T) {
 	if !c.NewAttempt(0, "test", "/a", "").Begin(t.Context(), false) {
 		t.Fatal("expected /a hit")
 	}
-	raw, identityETag := first.Render("identity")
+	raw, identityETag := first.Render("identity", false)
 	raw[0] = 'b'
-	compressed, gzipETag := first.Render("gzip")
+	compressed, gzipETag := first.Render("gzip", false)
 	if identityETag == gzipETag || first.CopyBody()[0] != 'a' || len(compressed) == 0 {
 		t.Fatal("variant bytes or ETag wrong")
 	}
@@ -73,7 +73,7 @@ func TestCacheConcurrentFillAndVariants(t *testing.T) {
 			a := c.NewAttempt(1, "host", "/page", "q=1")
 			if a.Begin(t.Context(), true) {
 				hits.Add(1)
-				body, tag := a.Entry().Render("br")
+				body, tag := a.Entry().Render("br", true)
 				if len(body) == 0 || tag == "" {
 					t.Error("lost encoded representation")
 				}

@@ -3,8 +3,10 @@ package delivery
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"regexp"
+	"sync"
 	"testing"
 
 	"github.com/andybalholm/brotli"
@@ -132,6 +134,35 @@ func TestEncodePreservesGzipBytes(t *testing.T) {
 	if got := Encode("gzip", body); !bytes.Equal(got, previous.Bytes()) {
 		t.Fatal("gzip wire representation changed")
 	}
+}
+
+func TestNegotiatedGzipReusesWritersWithoutChangingRepresentations(t *testing.T) {
+	// Include empty, short, and multi-window inputs so resetting a writer
+	// cannot accidentally retain the previous header, dictionary, or trailer.
+	payloads := [][]byte{nil, {0x00, 0xff, 0x00}, bytes.Repeat([]byte("prior data stays private "), 3000)}
+	for n := range 16 {
+		payloads = append(payloads, bytes.Repeat(fmt.Appendf(nil, "response-%02d ", n), 17*(n+1)))
+	}
+	expected := make([][]byte, len(payloads))
+	tags := make([]string, len(payloads))
+	for i, payload := range payloads {
+		expected[i] = Encode("gzip", payload)
+		tags[i] = RepresentationETag("gzip", expected[i])
+	}
+	var concurrent sync.WaitGroup
+	for worker := range 4 * cap(encodeSlots) {
+		concurrent.Go(func() {
+			for n := range 2 * len(payloads) {
+				i := (n + worker) % len(payloads)
+				got := EncodeNegotiated("gzip", payloads[i])
+				if !bytes.Equal(got, expected[i]) || RepresentationETag("gzip", got) != tags[i] {
+					t.Errorf("worker %d: payload %d produced a different gzip representation", worker, i)
+					return
+				}
+			}
+		})
+	}
+	concurrent.Wait()
 }
 
 func TestEncodeUnknownCodingPanicsWithoutLeakingSlot(t *testing.T) {

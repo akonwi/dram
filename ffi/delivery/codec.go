@@ -109,17 +109,30 @@ func parseWeight(value string) int {
 }
 
 // Limit process-wide encoder work and scratch memory, including cache misses
-// from different apps. Writers are not pooled: they are discarded after use.
+// from different apps.
 var encodeSlots = make(chan struct{}, min(4, runtime.GOMAXPROCS(0)))
 
 // Encode returns body encoded with coding. A writer failure or an unknown
 // coding is unexpected and panics instead of returning a partial body.
 func Encode(coding string, body []byte) []byte {
+	return encode(coding, body, false)
+}
+
+// EncodeNegotiated reuses gzip writers only on the opt-in negotiation path.
+func EncodeNegotiated(coding string, body []byte) []byte {
+	return encode(coding, body, true)
+}
+
+func encode(coding string, body []byte, reuseGzip bool) []byte {
 	if coding == "identity" {
 		return body
 	}
 	encodeSlots <- struct{}{}
 	defer func() { <-encodeSlots }()
+
+	if coding == "gzip" && reuseGzip {
+		return encodeGzip(body)
+	}
 
 	var buffer bytes.Buffer
 	var writer io.WriteCloser
@@ -139,12 +152,46 @@ func Encode(coding string, body []byte) []byte {
 	default:
 		panic(fmt.Sprintf("unsupported content coding %q", coding))
 	}
+	writeAndClose(writer, body)
+	return buffer.Bytes()
+}
+
+func writeAndClose(writer io.WriteCloser, body []byte) {
 	if _, err := writer.Write(body); err != nil {
 		panic(err)
 	}
 	if err := writer.Close(); err != nil {
 		panic(err)
 	}
+}
+
+// Use at most one writer per encoder slot and allocate them lazily. The
+// writer targets a stable sink, so an idle writer never retains a response
+// buffer (including when gzip's internal flate writer holds the sink).
+var gzipWriters = make(chan *gzipEncoder, cap(encodeSlots))
+
+type gzipEncoder struct {
+	writer *gzip.Writer
+	dest   io.Writer
+}
+
+func (e *gzipEncoder) Write(data []byte) (int, error) { return e.dest.Write(data) }
+
+// The caller holds an encoder slot. An unsuccessful encode isn't recycled.
+func encodeGzip(body []byte) []byte {
+	var encoder *gzipEncoder
+	select {
+	case encoder = <-gzipWriters:
+		encoder.writer.Reset(encoder)
+	default:
+		encoder = &gzipEncoder{}
+		encoder.writer = gzip.NewWriter(encoder)
+	}
+	var buffer bytes.Buffer
+	encoder.dest = &buffer
+	writeAndClose(encoder.writer, body)
+	encoder.dest = nil
+	gzipWriters <- encoder
 	return buffer.Bytes()
 }
 
