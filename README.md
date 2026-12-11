@@ -391,6 +391,48 @@ app.compress()                                   // defaults
 app.compress(min_bytes: 512, types: ["text/*"])  // custom
 ```
 
+To negotiate more codings, pass a non-empty, ordered `encodings` list. A
+client's higher `q` wins; list order breaks ties. An explicit exclusion takes
+precedence over `*`. Identity is the fallback unless explicitly weighted or
+excluded. An absent or empty `Accept-Encoding` selects identity. Only eligible
+responses can get `406 Not Acceptable`; ranges, streams, already encoded
+responses, and `no-transform` are left alone. When a handler supplies an ETag,
+compressed variants get strong validators derived from the encoded bytes.
+
+```ard
+app.compress(encodings: [dram::ContentCoding::br, dram::ContentCoding::zstd, dram::ContentCoding::gzip])
+```
+
+### Public response cache
+
+```ard
+app.public_cache(max_entries: 96, max_bytes: 16 * 1024 * 1024, max_body_bytes: 256 * 1024, ttl_seconds: 60)
+app.cached_get("/catalog", fn(request, response) {
+  response.headers.set("Cache-Control", "public, max-age=0, must-revalidate")
+  response.data(200, "text/html; charset=utf-8", render_catalog().bytes())
+})
+```
+
+Use `cached_get` on an app or group only when the public handler output is
+fully determined by host, escaped path, and raw query. Never put authorization,
+user-specific data, or required per-request work in a cached handler. Middleware
+still runs on hits. A handler that should run for a particular request must be
+reached through a cache bypass: for example, middleware can write its response
+headers before calling `next`, rather than after.
+
+The cache admits buffered `200` HTML GETs explicitly marked `Cache-Control:
+public`. Cookies, authorization, ranges, Datastar requests, request cache
+constraints and most HTTP preconditions bypass the cache. Responses with
+`Set-Cookie`, pre-encoded bodies, `private`, `no-store`, `no-cache`, or `Vary`
+other than `Accept-Encoding` are not stored. HEAD can read but not fill a GET
+entry. Entries expire by TTL or least-recently-used eviction. The byte budget
+covers keys, headers and retained body variants; the body-size limit applies
+to the original body. Cached variants have strong representation ETags.
+
+The cache does not change browser or proxy policy. In particular, don't grant
+freshness to a downstream shared cache if the same URL can serve personalized
+content; use revalidation or don't opt in. Each process has its own store.
+
 ### Server-sent events
 
 `response.sse(handler)` selects a deferred SSE delivery mode. The callback starts only after route and middleware dispatch completes, so outer middleware has a final opportunity to set headers. Dram sets status 200 and manages `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and `X-Content-Type-Options: nosniff` without adding a content length.

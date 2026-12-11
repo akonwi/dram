@@ -8,6 +8,7 @@ use dram/context as request_context
 use go:encoding/json
 use go:errors
 use go:fmt
+use go:github.com/akonwi/dram/ffi/delivery
 use go:io
 use go:net
 use go:net/http
@@ -92,6 +93,7 @@ struct Request {
   // The `Host` the client addressed (Go removes it from the headers).
   // Set for network requests; none for `Request::new`.
   host: Str?,
+  _escaped_path: Str?,
 }
 
 fn Request::new(method: Str, path: Str) Request {
@@ -103,6 +105,7 @@ fn Request::new(method: Str, path: Str) Request {
     headers: Headers::new(),
     body: [],
     context: request_context::background(),
+    _escaped_path: Maybe::new(target.escaped_path),
     path_params: [:],
   }
 }
@@ -153,6 +156,7 @@ impl Request {
       context: context,
       path_params: self.path_params,
       host: self.host,
+      _escaped_path: self._escaped_path,
     }
   }
 
@@ -196,6 +200,7 @@ private struct ServeOptions {
   panic: PanicObserver?,
   complete: CompletionObserver?,
   compression: Compression?,
+  public_cache: (&mut delivery::Cache)?,
   security: Headers?,
   cross_origin: CrossOrigin?,
   cors: Cors?,
@@ -269,6 +274,7 @@ private struct ResponseState {
   // Set by the innermost `security_headers`, so outer instances leave
   // the response to the more specific policy.
   secured: Bool?,
+  public_entry: (&mut delivery::Entry)?,
 }
 
 struct Response {
@@ -1291,6 +1297,7 @@ struct Route {
   middleware_handlers: [Middleware],
   handler: Handler,
   allow_cross_origin: Bool?,
+  _cache_public: Bool?,
 }
 
 struct App {
@@ -1302,6 +1309,7 @@ struct App {
   _panic_observer: PanicObserver?,
   _completion_observer: CompletionObserver?,
   _compression: Any?,
+  _public_cache: Any?,
   _security: Any?,
   _cross_origin: Any?,
   _redirect_trailing_slash: Bool?,
@@ -1329,6 +1337,10 @@ private fn serve_options(app: App, complete: CompletionObserver?) ServeOptions {
     panic: app._panic_observer,
     complete: complete,
     compression: compression_settings(app._compression),
+    public_cache: match app._public_cache {
+      value => unsafe::cast<&mut delivery::Cache>(value),
+      _ => Maybe::new(),
+    },
     security: security_settings(app._security),
     cross_origin: cross_origin_settings(app._cross_origin, cors),
     cors: cors,
@@ -1360,6 +1372,7 @@ fn App::new() App {
     _panic_observer: Maybe::new(),
     _completion_observer: Maybe::new(),
     _compression: Maybe::new(),
+    _public_cache: Maybe::new(),
     _security: Maybe::new(),
     _cross_origin: Maybe::new(),
     _redirect_trailing_slash: Maybe::new(true),
@@ -1410,14 +1423,33 @@ impl App {
   // has no-transform. Adds `Vary: Accept-Encoding` and gives the gzip
   // representation its own ETag (`"tag"` becomes `"tag-gzip"`). Event
   // streams are never compressed.
-  fn mut compress(min_bytes: Int?, types: [Str]?) {
+  fn mut compress(min_bytes: Int?, types: [Str]?, encodings: [ContentCoding]?) {
     if min_bytes.or(0) < 0 {
       panic("compression min bytes cannot be negative")
     }
+    let codings = encodings.map(fn(enabled) {
+      if enabled.size() == 0 {
+        panic("compression encodings must not be empty")
+      }
+      let names: &mut [Str] = &mut []
+      for coding in enabled {
+        let name = match coding {
+          ContentCoding::gzip => "gzip",
+          ContentCoding::br => "br",
+          ContentCoding::zstd => "zstd",
+        }
+        if list_contains(names.*, name) {
+          panic("duplicate compression encoding: {name}")
+        }
+        names.push(name)
+      }
+      names.*
+    })
     self._compression = Maybe::new<Any>(
       Compression{
         min_bytes: min_bytes.or(DEFAULT_COMPRESSION_MIN_BYTES),
         types: types,
+        codings: codings,
         cache: &mut GzipCache{lock: sync::Mutex{}, entries: [:]},
       },
     )
@@ -1503,8 +1535,20 @@ impl App {
     self._redirect_trailing_slash = Maybe::new(enabled.or(true))
   }
 
+  // Configure the per-app store for routes explicitly registered with cached_get.
+  fn mut public_cache(max_entries: Int, max_bytes: Int, max_body_bytes: Int, ttl_seconds: Int) {
+    self._public_cache = Maybe::new<Any>(
+      delivery::NewCache(max_entries, max_bytes, max_body_bytes, ttl_seconds),
+    )
+  }
+
+  // Register a GET whose explicitly public handler output depends only on the URL.
+  fn mut cached_get(path: Str, handler: Handler) {
+    register_route(self, "GET", path, [], false, true, handler)
+  }
+
   fn mut route(method: Str, path: Str, handler: Handler) {
-    register_route(self, method, path, [], false, handler)
+    register_route(self, method, path, [], false, false, handler)
   }
 
   fn mut group(prefix: Str) Group {
@@ -1645,6 +1689,7 @@ private fn snapshot_app(app: App) App {
     _panic_observer: app._panic_observer,
     _completion_observer: app._completion_observer,
     _compression: app._compression,
+    _public_cache: app._public_cache,
     _security: app._security,
     _cross_origin: app._cross_origin,
     _redirect_trailing_slash: app._redirect_trailing_slash,
@@ -1826,6 +1871,20 @@ struct Group {
 }
 
 impl Group {
+  // Like App.cached_get, with this group's middleware.
+  fn mut cached_get(path: Str, handler: Handler) {
+    validate_route_path(path)
+    register_route(
+      self._app,
+      "GET",
+      join_group_route(self._prefix, path),
+      self._middleware_handlers,
+      self._allow_cross_origin.or(false),
+      true,
+      handler,
+    )
+  }
+
   fn mut use(middleware: Middleware) {
     let middleware_handlers = &mut copy_middleware(self._middleware_handlers)
     middleware_handlers.push(middleware)
@@ -1857,6 +1916,7 @@ impl Group {
       join_group_route(self._prefix, path),
       self._middleware_handlers,
       self._allow_cross_origin.or(false),
+      false,
       handler,
     )
   }
@@ -1900,6 +1960,7 @@ private fn register_route(
   path: Str,
   middleware_handlers: [Middleware],
   allow_cross_origin: Bool,
+  cache_public: Bool,
   handler: Handler,
 ) {
   validate_route(method, path)
@@ -1921,6 +1982,7 @@ private fn register_route(
       middleware_handlers: copy_middleware(middleware_handlers),
       handler: handler,
       allow_cross_origin: Maybe::new(allow_cross_origin),
+      _cache_public: Maybe::new(cache_public),
     },
   )
 }
@@ -1954,11 +2016,18 @@ private fn join_group_route(prefix: Str, path: Str) Str {
 private struct RequestTarget {
   path: Str,
   raw_query: Str,
+  escaped_path: Str,
 }
 
 private fn parse_request_target(target: Str) RequestTarget {
   match url::ParseRequestURI(target) {
-    ok(parsed) => RequestTarget{path: parsed.Path, raw_query: parsed.RawQuery},
+    ok(parsed) => {
+      RequestTarget{
+        path: parsed.Path,
+        raw_query: parsed.RawQuery,
+        escaped_path: delivery::EscapedPath(parsed),
+      }
+    },
     err(message) => panic("invalid request target '{target}': {message}"),
   }
 }
@@ -2075,6 +2144,10 @@ private fn serve_http(
             headers: headers.*,
             body: body,
             context: raw_request.Context(),
+            _escaped_path: match options.public_cache {
+              _cache => Maybe::new(delivery::EscapedPath(raw_request.URL)),
+              _ => Maybe::new(),
+            },
             path_params: [:],
             host: Maybe::new(raw_request.Host),
           }
@@ -2159,6 +2232,32 @@ private fn handle_bounded(
 // choose gzip or identity, then answer 304 when `If-None-Match` holds the
 // selected representation's ETag.
 private fn negotiate(request: Request, response: Response, compression: Compression?) Response {
+  let state = response_state(response)
+  if state.mode == ResponseMode::Buffered {
+    let codes = match compression {
+      settings => settings.codings,
+      _ => Maybe::new(),
+    }
+    let memo = match state.public_entry {
+      entry => {
+        match entry.SameBody(response.body) {
+          true => Maybe::new(entry),
+          false => Maybe::new(),
+        }
+      },
+      _ => Maybe::new(),
+    }
+    if codes.is_some() or memo.is_some() {
+      negotiate_representation(request, response, compression, codes, memo)
+    } else {
+      negotiate_legacy(request, response, compression)
+    }
+  } else {
+    response
+  }
+}
+
+private fn negotiate_legacy(request: Request, response: Response, compression: Compression?) Response {
   mut response = response
   let negotiated = &mut response
   if response_state(response).mode == ResponseMode::Buffered {
@@ -2185,22 +2284,111 @@ private fn negotiate(request: Request, response: Response, compression: Compress
   negotiated.*
 }
 
+private fn negotiate_representation(
+  request: Request,
+  response: Response,
+  compression: Compression?,
+  codes: [Str]?,
+  memo: (&mut delivery::Entry)?,
+) Response {
+  mut response = response
+  let selected = &mut response
+  let coding = match compression {
+    settings => {
+      match codes {
+        names => {
+          let eligible = compression_eligible(selected.*, settings) and media_type(selected.headers.get("Content-Type").or("")) != "text/event-stream" and selected.headers.get("Content-Range").is_none() and request.headers.get("Range").is_none() and (not has_directive(request.headers.values("Cache-Control"), "no-transform"))
+          if eligible {
+            vary_encoding(selected)
+            delivery::SelectCoding(request.headers.values("Accept-Encoding"), names)
+          } else {
+            "identity"
+          }
+        },
+        _ => {
+          if select_gzip(request, selected, settings) {
+            "gzip"
+          } else {
+            "identity"
+          }
+        },
+      }
+    },
+    _ => "identity",
+  }
+  if coding == "" {
+    selected.text(406, "No acceptable content encoding")
+    for name in [
+      "ETag",
+      "Last-Modified",
+      "Content-Encoding",
+      "Content-Language",
+      "Content-Location",
+      "Content-Digest",
+      "Repr-Digest",
+      "Content-MD5",
+      "Accept-Ranges",
+    ] {
+      selected.headers.delete(name)
+    }
+    selected.headers.set("Cache-Control", "no-store")
+    selected.*
+  } else {
+    match memo {
+      entry => {
+        let body, etag = entry.Render(coding)
+        selected.body = body
+        selected.headers.set("ETag", etag)
+      },
+      _ => {
+        if coding != "identity" {
+          selected.body = delivery::Encode(coding, selected.body)
+          if selected.headers.get("ETag").is_some() {
+            selected.headers.set("ETag", delivery::RepresentationETag(coding, selected.body))
+          }
+        }
+      },
+    }
+    if coding != "identity" {
+      selected.headers.set("Content-Encoding", coding)
+      for name in ["Content-Digest", "Repr-Digest", "Content-MD5", "Accept-Ranges"] {
+        selected.headers.delete(name)
+      }
+    }
+    if selected.status == 200 and (request.method == "GET" or request.method == "HEAD") and delivery::MatchesIfNoneMatch(
+      request.headers.values("If-None-Match"),
+      selected.headers.get("ETag").or(""),
+    ) {
+      selected.status = 304
+      selected.body = []
+    }
+    selected.*
+  }
+}
+
+private fn vary_encoding(response: &mut Response) {
+  let varies = has_directive(response.headers.values("Vary"), "Accept-Encoding") or has_directive(response.headers.values("Vary"), "*")
+  if not varies {
+    response.headers.add("Vary", "Accept-Encoding")
+  }
+}
+
 // Whether to gzip this response for this request. Adds `Vary:
 // Accept-Encoding` to every response whose encoding depends on the client.
 private fn select_gzip(request: Request, response: &mut Response, settings: Compression) Bool {
-  let status = response.status
-  let has_body = status >= 200 and status != 204 and status != 205 and status != 304 and status != 206
-  let media = media_type(response.headers.get("Content-Type").or(""))
-  let eligible = has_body and response.body.size() > 0 and response.body.size() >= settings.min_bytes and response.headers.get("Content-Encoding").is_none() and (not has_directive(response.headers.values("Cache-Control"), "no-transform")) and compressible(media, settings.types)
-  if eligible {
-    let varies = has_directive(response.headers.values("Vary"), "Accept-Encoding") or has_directive(response.headers.values("Vary"), "*")
-    if not varies {
-      response.headers.add("Vary", "Accept-Encoding")
-    }
+  if compression_eligible(response.*, settings) {
+    vary_encoding(response)
     accepts_gzip(request.headers.values("Accept-Encoding"))
   } else {
     false
   }
+}
+
+private fn compression_eligible(response: Response, settings: Compression) Bool {
+  let status = response.status
+  let has_body = status >= 200 and status != 204 and status != 205 and status != 304 and status != 206
+  let media = media_type(response.headers.get("Content-Type").or(""))
+  has_body and response.body.size() > 0 and response.body.size() >= settings.min_bytes and response.headers.get("Content-Encoding").is_none() and (not has_directive(response.headers.values("Cache-Control"), "no-transform")) and compressible(media, settings.types)
 }
 
 private fn not_modified(request: Request, response: Response) Bool {
@@ -2326,7 +2514,14 @@ private fn compression_settings(stored: Any?) Compression? {
   }
 }
 
+enum ContentCoding {
+  gzip,
+  br,
+  zstd,
+}
+
 private struct Compression {
+  codings: [Str]?,
   min_bytes: Int,
   types: [Str]?,
   cache: &mut GzipCache,
@@ -2598,9 +2793,100 @@ private fn route_request(
     }
     denied.*
   } else {
-    dispatch(selected_middleware.*, 0, selected_handler, routed_request.*, response)
+    match options.public_cache {
+      cache => {
+        match routes.at(route_index) {
+          route => {
+            if route._cache_public.or(false) and cache_request_eligible(routed_request.*) {
+              dispatch_public(
+                cache,
+                route_index,
+                route,
+                selected_middleware.*,
+                routed_request.*,
+                response,
+              )
+            } else {
+              dispatch(selected_middleware.*, 0, selected_handler, routed_request.*, response)
+            }
+          },
+          _ => dispatch(selected_middleware.*, 0, selected_handler, routed_request.*, response),
+        }
+      },
+      _ => dispatch(selected_middleware.*, 0, selected_handler, routed_request.*, response),
+    }
     response.*
   }
+}
+
+private fn cache_request_eligible(request: Request) Bool {
+  (request.method == "GET" or request.method == "HEAD") and request.body.size() == 0 and delivery::RequestEligible(request.headers._raw)
+}
+
+private fn cache_response_eligible(response: Response) Bool {
+  response.status == 200 and response_state(response).mode == ResponseMode::Buffered and media_type(response.headers.get("Content-Type").or("")) == "text/html" and delivery::ResponseEligible(response.headers._raw)
+}
+
+private fn dispatch_public(
+  cache: &mut delivery::Cache,
+  route_index: Int,
+  route: Route,
+  middleware_handlers: [Middleware],
+  original: Request,
+  response: &mut Response,
+) {
+  let attempt = cache.NewAttempt(
+    route_index,
+    original.host.or(""),
+    delivery::ResolveEscapedPath(original._escaped_path.or(""), original.path),
+    original.raw_query,
+  )
+  defer attempt.Abort()
+  dispatch(
+    middleware_handlers,
+    0,
+    Maybe::new(fn(request: Request, reply: &mut Response) {
+      let unchanged = original.method == request.method and original.path == request.path and original.raw_query == request.raw_query and original.host.or("") == request.host.or("") and original._escaped_path.or("") == request._escaped_path.or("") and route_params_match(route, request)
+      let untouched = reply.status == 404 and reply.body.size() == 0 and reply.headers.names().size() == 0 and response_state(reply.*).mode == ResponseMode::Buffered
+      if unchanged and untouched and cache_request_eligible(request) {
+        if attempt.Begin(request.context, request.method == "GET") {
+          let entry = attempt.Entry()
+          reply.status = 200
+          reply.headers = Headers{_raw: entry.CopyHeaders()}
+          reply.body = entry.CopyBody()
+        } else {
+          route.handler(request, reply)
+          if cache_response_eligible(reply.*) {
+            attempt.Stage(reply.headers._raw, reply.body)
+          }
+        }
+      } else {
+        route.handler(request, reply)
+      }
+    }),
+    original,
+    response,
+  )
+  if attempt.Finish(cache_response_eligible(response.*)) {
+    response_state(response.*).public_entry = Maybe::new(attempt.Entry())
+  }
+}
+
+private fn route_params_match(route: Route, request: Request) Bool {
+  // Rebuild the parameters so in-place mutations of a shared map cannot pass.
+  let expected = match_route(route.segments, strings::Split(request.path, "/")).params
+  mut same = expected.size() == request.path_params.size()
+  for key in expected.keys() {
+    match request.path_params.get(key) {
+      value => {
+        if value != expected.get(key).or("") {
+          same = false
+        }
+      },
+      _ => { same = false },
+    }
+  }
+  same
 }
 
 private fn dispatch(

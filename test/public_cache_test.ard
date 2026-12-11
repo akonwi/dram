@@ -1,0 +1,249 @@
+use ard/async
+use ard/testing
+
+use dram/dram
+use go:net/http
+use go:net/http/httptest
+use go:strings
+use go:sync/atomic
+use go:time
+
+fn request(app: &mut dram::App, method: Str, target: Str, headers: [Str: Str]) &mut httptest::ResponseRecorder {
+  let raw = httptest::NewRequest(method, target, strings::NewReader(""))
+  for key in headers.keys() {
+    raw.Header.Set(key, headers.get(key).or(""))
+  }
+  let reply = httptest::NewRecorder()
+  let handler: http::Handler = app.*
+  handler.ServeHTTP(reply, raw)
+  reply
+}
+
+fn configured() &mut dram::App {
+  let app = &mut dram::App::new()
+  app.public_cache(max_entries: 32, max_bytes: 16_384, max_body_bytes: 2048, ttl_seconds: 60)
+  app
+}
+
+fn html(reply: &mut dram::Response, text: Str) {
+  reply.headers.set("Cache-Control", "public, max-age=0, must-revalidate")
+  reply.data(200, "text/html; charset=utf-8", text.bytes())
+}
+
+test fn credentials_range_and_request_cache_directives_do_not_read_or_fill() Void!Str {
+  let app = configured()
+  let calls = &mut 0
+  app.cached_get("/:kind", fn(req, reply) {
+    calls.* = calls.* + 1
+    html(reply, "handler-{calls.*}")
+  })
+  for name in ["Cookie", "Authorization", "Range", "Datastar-Request", "Cache-Control", "Pragma"] {
+    let headers: [Str: Str] = [name: "no-cache"]
+    let url = "/{name}"
+    let cold = request(app, "GET", url, headers).Body.String()
+    let public = request(app, "GET", url, [:]).Body.String()
+    let warm = request(app, "GET", url, headers).Body.String()
+    let hit = request(app, "GET", url, [:]).Body.String()
+    try testing::assert(cold != public and warm != public and hit == public, "cache isolation: {name}")
+  }
+  testing::assert(calls.* == 18, "cache did not skip exactly the eligible hits")
+}
+
+test fn no_replay_of_ineligible_handler_or_final_responses() Void!Str {
+  let app = configured()
+  let calls = &mut 0
+  app.use(fn(req, response, next) {
+    if req.path == "/pre-cookie" {
+      response.headers.set("Set-Cookie", "before=1")
+    }
+    next.run(req, response)
+    if req.path == "/post-cookie" {
+      response.headers.set("Set-Cookie", "after=1")
+    }
+  })
+  app.cached_get("/:case", fn(req, response) {
+    calls.* = calls.* + 1
+    html(response, "call-{calls.*}")
+    match req.path {
+      "/handler-cookie" => response.headers.add("Set-Cookie", "handler=1"),
+      "/private" => response.headers.add("Cache-Control", "private"),
+      "/no-store" => response.headers.add("Cache-Control", "no-store"),
+      "/no-cache" => response.headers.add("Cache-Control", "no-cache"),
+      "/not-public" => response.headers.delete("Cache-Control"),
+      "/vary" => response.headers.set("Vary", "Accept-Encoding, Cookie"),
+      "/star" => response.headers.set("Vary", "*"),
+      "/json" => response.json(200, "call-{calls.*}"),
+      "/error" => response.text(500, "call-{calls.*}"),
+      "/stream" => {
+        let body = "call-{calls.*}"
+        response.sse(fn(events) {
+          events.send(data: body)
+        })
+      },
+      _ => (),
+    }
+  })
+  for path in [
+    "/pre-cookie",
+    "/post-cookie",
+    "/handler-cookie",
+    "/private",
+    "/no-store",
+    "/no-cache",
+    "/not-public",
+    "/vary",
+    "/star",
+    "/json",
+    "/error",
+    "/stream",
+  ] {
+    let first = request(app, "GET", path, [:])
+    let second = request(app, "GET", path, [:])
+    try testing::assert(first.Body.String() != second.Body.String(), "replayed {path}")
+  }
+  testing::pass()
+}
+
+test fn group_middleware_and_security_run_on_every_request() Void!Str {
+  let app = configured()
+  let fills = &mut 0
+  let visits = &mut 0
+  let group = &mut app.group("/catalog")
+  group.use(fn(req, reply, next) {
+    visits.* = visits.* + 1
+    if req.headers.get("X-Deny").is_some() {
+      reply.text(403, "denied")
+    } else {
+      next.run(req, reply)
+      reply.headers.set("X-Visit", visits.*.to_str())
+      if req.headers.get("X-Rewrite").is_some() {
+        reply.body = "changed body".bytes()
+      }
+    }
+  })
+  group.cached_get("/page", fn(req, reply) {
+    fills.* = fills.* + 1
+    html(reply, "catalog")
+  })
+  let hit = request(app, "GET", "/catalog/page", [:])
+  let hit2 = request(app, "GET", "/catalog/page", [:])
+  let denied = request(app, "GET", "/catalog/page", ["X-Deny": "1"])
+  let rewritten = request(app, "GET", "/catalog/page", ["X-Rewrite": "1"])
+  let hit3 = request(app, "GET", "/catalog/page", [:])
+  try testing::assert(fills.* == 1 and visits.* == 5, "middleware bypassed or handler repeated")
+  try testing::assert(
+    hit.Header().Get("X-Visit") == "1" and hit2.Header().Get("X-Visit") == "2",
+    "middleware header replayed",
+  )
+  try testing::assert(
+    hit3.Header().Get("X-Content-Type-Options") == "nosniff",
+    "security headers missing on hit",
+  )
+  try testing::assert(denied.Code == 403, "cache bypassed authorization middleware")
+  try testing::assert(
+    rewritten.Body.String() == "changed body" and rewritten.Header().Get("ETag") != hit.Header().Get("ETag") and hit3.Body.String() == "catalog",
+    "middleware mutation replayed",
+  )
+  testing::pass()
+}
+
+test fn key_keeps_exact_host_escaped_path_and_query() Void!Str {
+  let app = configured()
+  let calls = &mut 0
+  app.cached_get("/:kind", fn(req, reply) {
+    calls.* = calls.* + 1
+    html(reply, "call-{calls.*}")
+  })
+  for target in [
+    "http://one.test/page",
+    "http://two.test/page",
+    "http://one.test/%70age",
+    "http://one.test/page?",
+    "http://one.test/page?a=1&b=2",
+    "http://one.test/page?b=2&a=1",
+  ] {
+    let first = request(app, "GET", target, [:])
+    let second = request(app, "GET", target, [:])
+    try testing::assert(first.Body.String() == second.Body.String(), "no cache hit for {target}")
+  }
+  testing::assert(calls.* == 6, "keys collided")
+}
+
+test fn head_reads_only_and_explicit_head_wins() Void!Str {
+  let app = configured()
+  let calls = &mut 0
+  app.cached_get("/:kind", fn(req, reply) {
+    calls.* = calls.* + 1
+    html(reply, "hello")
+  })
+  app.head("/explicit", fn(req, reply) {
+    reply.text(202, "explicit")
+  })
+  let cold = request(app, "HEAD", "/page", [:])
+  let fill = request(app, "GET", "/page", [:])
+  let warm = request(app, "HEAD", "/page", [:])
+  let explicit = request(app, "HEAD", "/explicit", [:])
+  try testing::assert(cold.Body.Len() == 0 and warm.Body.Len() == 0, "HEAD carried a body")
+  try testing::assert(
+    warm.Header().Get("ETag") == fill.Header().Get("ETag") and warm.Header().Get("Content-Length") == "5",
+    "HEAD representation mismatch",
+  )
+  try testing::assert(explicit.Code == 202 and calls.* == 2, "HEAD skipped explicit route or filled")
+  testing::pass()
+}
+
+test fn neither_cache_registration_nor_budget_alone_activates_cache() Void!Str {
+  let calls = &mut 0
+  let handler: dram::Handler = fn(req, reply) {
+    calls.* = calls.* + 1
+    html(reply, "uncached")
+  }
+  let first = &mut dram::App::new()
+  first.cached_get("/page", handler)
+  let second = configured()
+  second.get("/page", handler)
+  request(first, "GET", "/page", [:])
+  request(first, "GET", "/page", [:])
+  request(second, "GET", "/page", [:])
+  request(second, "GET", "/page", [:])
+  testing::assert(calls.* == 4, "cache activated without both opt-ins")
+}
+
+test fn handle_does_not_use_stale_key_after_request_path_is_replaced() Void!Str {
+  let app = configured()
+  app.cached_get("/:name", fn(req, reply) {
+    html(reply, req.path)
+  })
+  let changed = &mut dram::Request::new("GET", "/%61")
+  changed.path = "/b"
+  let b = app.handle(changed.*)
+  let a = app.handle(dram::Request::new("GET", "/%61"))
+  testing::assert(
+    Str::from(b.body) == "/b" and Str::from(a.body) == "/a",
+    "stale escaped path caused a cache collision",
+  )
+}
+
+test fn bound_server_preserves_public_cache_configuration() Void!Str {
+  let app = configured()
+  let calls = &mut atomic::Int64{}
+  app.cached_get("/page", fn(req, reply) {
+    html(reply, "call-{calls.Add(Int64::from(1))}")
+  })
+  let server = try app.bind(port: 0)
+  defer server.close()
+  async::start(fn() {
+    server.serve()
+  })
+  let target = "http://{server.address()}/page"
+  let client = &mut http::Client{Timeout: 5 * time::Second}
+  let fill = try client.Get(target) -> error { Result::err(error.error()) }
+  fill.Body.Close()
+  let hit = try client.Get(target) -> error { Result::err(error.error()) }
+  hit.Body.Close()
+  let tag = fill.Header.Get("ETag")
+  testing::assert(
+    fill.StatusCode == 200 and hit.StatusCode == 200 and tag != "" and hit.Header.Get("ETag") == tag and calls.Load() == 1,
+    "App.bind must serve the configured cache and preserve its validator",
+  )
+}

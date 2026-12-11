@@ -36,3 +36,5 @@ Common statuses are `Proposed`, `Accepted`, `Superseded`, and `Deprecated`. When
 - [0007: Add Cookie, Redirect, and Security Header Helpers](./adrs/0007-add-cookie-redirect-and-security-header-helpers.md)
 - [0008: Secure Responses and Requests by Default](./adrs/0008-secure-responses-and-requests-by-default.md)
 - [0009: Redirect Trailing Slashes](./adrs/0009-redirect-trailing-slashes.md)
+- [0010: Add CORS](./adrs/0010-add-cors.md)
+- [0011: Bound Public Response Caching and Negotiate Content Codings](./adrs/0011-bound-public-response-caching-and-negotiate-content-codings.md)

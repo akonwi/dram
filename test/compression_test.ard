@@ -233,3 +233,100 @@ test fn compression_sees_the_response_after_all_middleware() Void!Str {
   try testing::assert(json.Header().Get("Content-Encoding") == "", "type outside custom list gzipped")
   testing::pass()
 }
+
+test fn negotiated_cache_keeps_brotli_zstd_gzip_and_identity_distinct() Void!Str {
+  let app = &mut dram::App::new()
+  app.public_cache(max_entries: 8, max_bytes: 32_768, max_body_bytes: 4096, ttl_seconds: 60)
+  app.compress(
+    encodings: [dram::ContentCoding::br, dram::ContentCoding::zstd, dram::ContentCoding::gzip],
+  )
+  let calls = &mut 0
+  app.cached_get("/page", fn(req, response) {
+    calls.* = calls.* + 1
+    response.headers.set("Cache-Control", "public")
+    response.data(200, "text/html", large_text().bytes())
+  })
+  let handler: http::Handler = app.*
+  let br = serve(handler, "GET", "/page", ["Accept-Encoding": "zstd, br, gzip"])
+  let zstd = serve(handler, "GET", "/page", ["Accept-Encoding": "br;q=0, zstd;q=0.8, *;q=0.1"])
+  let gzip = serve(handler, "GET", "/page", ["Accept-Encoding": "gzip;q=0.9, br;q=0.3"])
+  let plain = serve(handler, "GET", "/page", ["Accept-Encoding": "br;q=.1, identity;q=.5"])
+  let refused = serve(handler, "GET", "/page", ["Accept-Encoding": "*;q=0"])
+  try testing::assert(
+    br.Header().Get("Content-Encoding") == "br" and zstd.Header().Get("Content-Encoding") == "zstd" and gzip.Header().Get("Content-Encoding") == "gzip",
+    "weights or tie preference",
+  )
+  try testing::assert(
+    plain.Header().Get("Content-Encoding") == "" and plain.Body.String() == large_text(),
+    "explicit identity did not win",
+  )
+  try testing::assert(
+    refused.Code == 406 and refused.Header().Get("ETag") == "" and refused.Header().Get("Vary") == "Accept-Encoding",
+    "expected negotiated 406",
+  )
+
+  let tags: &mut [Str] = &mut []
+  for first in [br, zstd, gzip, plain] {
+    let encoding = first.Header().Get("Content-Encoding")
+    let choices = match encoding {
+      "" => "identity",
+      name => name,
+    }
+    let tag = first.Header().Get("ETag")
+    try testing::assert(
+      tag != "" and first.Header().Get("Vary") == "Accept-Encoding",
+      "missing representation metadata",
+    )
+    for previous in tags.* {
+      try testing::assert(previous != tag, "different representations share an ETag")
+    }
+    tags.push(tag)
+    let head = serve(handler, "HEAD", "/page", ["Accept-Encoding": choices])
+    try testing::assert(
+      head.Body.Len() == 0 and head.Header().Get("ETag") == tag and head.Header().Get("Content-Encoding") == encoding and head.Header().Get("Content-Length") == first.Body.Len().to_str(),
+      "HEAD representation mismatch: {choices}",
+    )
+    let conditional = serve(
+      handler,
+      "GET",
+      "/page",
+      ["Accept-Encoding": choices, "If-None-Match": "W/{tag}"],
+    )
+    try testing::assert(
+      conditional.Code == 304 and conditional.Body.Len() == 0 and conditional.Header().Get("ETag") == tag and conditional.Header().Get("Content-Encoding") == encoding and conditional.Header().Get("Content-Length") == "",
+      "304 representation mismatch: {choices}",
+    )
+  }
+  let wrong = serve(
+    handler,
+    "HEAD",
+    "/page",
+    ["Accept-Encoding": "zstd", "If-None-Match": br.Header().Get("ETag")],
+  )
+  try testing::assert(wrong.Code == 200 and calls.* == 1, "wrong validator matched or handler ran again")
+  testing::pass()
+}
+
+test fn negotiated_codings_leave_ineligible_responses_untouched() Void!Str {
+  let app = text_app()
+  app.compress(
+    encodings: [dram::ContentCoding::br, dram::ContentCoding::zstd],
+    types: ["text/*", "image/*"],
+  )
+  let handler: http::Handler = app.*
+  for path in ["/small", "/no-transform", "/no-content", "/events"] {
+    let reply = serve(handler, "GET", path, ["Accept-Encoding": "identity;q=0, br"])
+    try testing::assert(
+      reply.Code != 406 and reply.Header().Get("Content-Encoding") == "" and reply.Header().Get("Vary") == "",
+      "transformed ineligible {path}",
+    )
+  }
+  let encoded = serve(handler, "GET", "/encoded", ["Accept-Encoding": "zstd"])
+  try testing::assert(encoded.Header().Get("Content-Encoding") == "br", "recompressed existing coding")
+  let range_reply = serve(handler, "GET", "/page", ["Accept-Encoding": "br", "Range": "bytes=0-2"])
+  try testing::assert(
+    range_reply.Header().Get("Content-Encoding") == "" and range_reply.Body.String() == large_text(),
+    "transformed Range request",
+  )
+  testing::pass()
+}
